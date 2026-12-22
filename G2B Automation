@@ -118,7 +118,7 @@ function onOpen() {
     )
     .addSeparator()
     .addItem("⏹ 실행 중인 자동 트리거 모두 중지", "clearAllTriggers")
-    .addItem("📊 3_업체정보DB 고도화 (O열 구분 + P~R열 우선순위)", "runCorpEnhancementAll")
+    .addItem("📊 3_업체정보DB 고도화 (I열 역할 + O열 구분 + P~R열 우선순위)", "runCorpEnhancementAll")
     .addToUi() ;
 }
 
@@ -2731,6 +2731,7 @@ function calculateCorpPriorities(silent = false) {
 
   const s3Last = s3.getLastRow();
   const bizCol = s3.getRange(2, 1, s3Last - 1, 1).getValues();
+  const outI = [];
   const outPQR = [];
 
   for (let i = 0; i < bizCol.length; i++) {
@@ -2738,9 +2739,15 @@ function calculateCorpPriorities(silent = false) {
     const c = corpStats.get(biz);
 
     if (!c) {
+      outI.push(["정보없음"]);
       outPQR.push(["C등급", 0, ""]);
       continue;
     }
+
+    const roleLabel = c.win > 0
+      ? (c.bid > c.win ? "복합" : "낙찰경험")
+      : "참여이력";
+    outI.push([roleLabel]);
 
     const kwList = Array.from(c.kwMap.entries()).map(([kw, k]) => ({
       kw,
@@ -2770,6 +2777,7 @@ function calculateCorpPriorities(silent = false) {
     outPQR.push([grade, totalScore, rankText]);
   }
 
+  s3.getRange(2, 9, s3Last - 1, 1).setValues(outI);
   s3.getRange(2, 16, s3Last - 1, 3).setValues(outPQR);
   if (!silent) {
     safeAlert(`✅ 우선순위 산출 완료 (가중치 미적용)\n집계 공고: ${seenBidKeys.size}건 / 반영 업체: ${bizCol.length}개사`);
