@@ -26,8 +26,8 @@ const CONFIG = {
   ],
 
   // [초기 적재용] 전체 조회 기간 (YYYYMMDD 형식)
-  START_DATE: "20211210",
-  END_DATE: "20261210",
+  START_DATE: "YYYMMDD",
+  END_DATE: "YYYMMDD",
 
   // 1회 최대 조회 일수 7일
   MAX_DAYS_PER_CALL: 7,
