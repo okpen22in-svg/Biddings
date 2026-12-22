@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * [v5.6 통합판] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
+ * [v5.7 통합판] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
  * - 초기 적재: 1(병렬수집 + K열 키워드) → 2(AI분류) → 3(병렬 Upsert A~M) → 4(병렬 Upsert A~N)
  * - 운영 전환: 매일 최근 N일 증분 수집 → AI분류 → Upsert → 키워드집계 → 공유시트 동적 미러링
  * - 기존 적재/정제 데이터 및 수기 CRM 리드등급(L열) 무손실 보존
@@ -62,7 +62,7 @@ const OPS_CONFIG = {
   // 운영용 1회 실행 안전 한도 (초기 적재와 동일하게 260초)
   TIME_LIMIT_MS: 260 * 1000,
   // 일일 자동화 신규 입찰공고/사전규격 알림 수신 메일 (실행 계정 외 추가 수신처)
-  NOTIFY_EMAILS: ["이메일 "]
+  NOTIFY_EMAILS: ["메일링 리스트_이메일주소"]
 };
 
 /**
@@ -81,7 +81,7 @@ const MIRROR_CONFIG = {
  */
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
-  ui.createMenu("❄️ 나라장터 수집기 v5.6")
+  ui.createMenu("❄️ 나라장터 수집기 v5.7")
     .addItem("0. 시트 및 상태 전체 초기화 (주의: 데이터 삭제)", "setupSheets")
     .addItem("0-1. API 연결 사전 진단 (필수)", "testAllApis")
     .addSeparator()
@@ -141,7 +141,7 @@ function setupSheets() {
     "STEP4_UNREGISTERED", "GEMINI_AUTH_INVALID"
   ].forEach(k => props.deleteProperty(k));
 
-  safeAlert("✅ [v5.6] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
+  safeAlert("✅ [v5.7] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
 }
 
 function ensureRawSheet(ss, clearExisting) {
@@ -532,7 +532,7 @@ function testAllApis() {
     results.push(`❌ 2단계 Gemini API 오류: ${e.message}`);
   }
 
-  safeAlert("[v5.6 API 사전 진단 결과]\n\n" + results.join("\n\n"));
+  safeAlert("[v5.7 API 사전 진단 결과]\n\n" + results.join("\n\n"));
 }
 
 /* ============================================================================
@@ -1834,6 +1834,8 @@ function ops_runDailyPipeline() {
     if (upcomingSummary && (upcomingSummary.newBids.length > 0 || upcomingSummary.newSpecs.length > 0)) {
       sendDailyNewUpcomingEmail(upcomingSummary);
     }  
+
+
     Logger.log("✅ 운영 파이프라인 1회 사이클 완료");
   } catch (e) {
     Logger.log(`❌ 운영 파이프라인 예외: ${e.message}`);
@@ -2039,7 +2041,7 @@ function sendCompletionEmailAlarm() {
     .join(", ");
   const sheetUrl = ss.getUrl();
 
-  const subject = `[나라장터 수집기 v5.6] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
+  const subject = `[나라장터 수집기 v5.7] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
   const body = [
     "안녕하세요, 나라장터 냉동/냉장 입찰 데이터 무인 자동 수집이 모두 완료되었습니다.",
     "",
@@ -2223,6 +2225,9 @@ function ensurePreSpecSheet(ss) {
 
 function parseG2bDateTimeMs(val) {
   if (!val) return 0;
+  if (val instanceof Date) {
+    return isNaN(val.getTime()) ? 0 : val.getTime();
+  }
   const digits = String(val).replace(/[^0-9]/g, "");
   if (digits.length >= 12) {
     const iso = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}T${digits.slice(8, 10)}:${digits.slice(10, 12)}:00+09:00`;
@@ -2391,7 +2396,7 @@ function ops_collectUpcomingBidsAndSpecs(autoContext) {
   const bidSheet = ensureUpcomingBidSheet(ss);
   const specSheet = ensurePreSpecSheet(ss);
 
-  const { startStr, endStr } = ops_getRollingDateRange(OPS_CONFIG.LOOKBACK_DAYS || 7);
+  const { startStr, endStr } = ops_getRollingDateRange(OPS_CONFIG.LOOKBACK_DAYS || 14);
   const g2bKey = getFormattedG2bKey();
   const nowMs = Date.now();
   const nowStr = Utilities.formatDate(new Date(nowMs), Session.getScriptTimeZone() || "Asia/Seoul", "yyyy-MM-dd HH:mm");
@@ -2471,24 +2476,32 @@ function ops_collectUpcomingBidsAndSpecs(autoContext) {
     Logger.log(`⚠️ 진행중 입찰공고 수집 경고(입찰공고정보서비스 활용신청 확인): ${e.message}`);
   }
 
+  const existingBidGrid = bidSheet.getLastRow() >= 2
+    ? bidSheet.getRange(2, 1, bidSheet.getLastRow() - 1, 12).getValues()
+    : [];
+  const bidIdxMap = new Map();
+  existingBidGrid.forEach((r, idx) => {
+    const p = String(r[0] || "").trim().split("-");
+    const nk = p.length >= 2 ? makeNormBidKey(p[0], p[1]) : String(r[0] || "").trim();
+    if (nk && !bidIdxMap.has(nk)) bidIdxMap.set(nk, idx);
+  });
+
+  // 신규 공고(bidList) 유무와 무관하게 기존 시트의 마감 상태를 항상 갱신
+  let bidGridDirty = false;
+  for (let r = 0; r < existingBidGrid.length; r++) {
+    const cMs = parseG2bDateTimeMs(existingBidGrid[r][6]);
+    if (cMs > 0 && cMs < nowMs && existingBidGrid[r][2] !== "마감") {
+      existingBidGrid[r][2] = "마감";
+      existingBidGrid[r][11] = nowStr; // L열 최종갱신일시 함께 갱신
+      bidGridDirty = true;
+    }
+  }
+
   const bidList = Array.from(bidCandidatesMap.values());
   if (bidList.length > 0 && Date.now() - startTime <= timeLimit) {
     const aiMap = filterItemsByGeminiForOps(bidList, String(CONFIG.GEMINI_API_KEY || "").trim());
     const targetBidsForReserve = bidList.filter(b => aiMap.get(b.key) === "대상(TRUE)");
     const reserveMap = fetchReservePriceMapForBids(targetBidsForReserve, g2bKey);
-
-    const existingBidGrid = bidSheet.getLastRow() >= 2 ? bidSheet.getRange(2, 1, bidSheet.getLastRow() - 1, 12).getValues() : [];
-    const bidIdxMap = new Map();
-    existingBidGrid.forEach((r, idx) => {
-      const p = String(r[0] || "").trim().split("-");
-      const nk = p.length >= 2 ? makeNormBidKey(p[0], p[1]) : String(r[0] || "").trim();
-      if (nk && !bidIdxMap.has(nk)) bidIdxMap.set(nk, idx);
-    });
-
-    for (let r = 0; r < existingBidGrid.length; r++) {
-      const cMs = parseG2bDateTimeMs(existingBidGrid[r][6]);
-      if (cMs > 0 && cMs < nowMs) existingBidGrid[r][2] = "마감";
-    }
 
     for (const b of bidList) {
       const aiFlag = aiMap.get(b.key) || "대상(TRUE)";
@@ -2520,11 +2533,12 @@ function ops_collectUpcomingBidsAndSpecs(autoContext) {
           });
         }
       }
+      bidGridDirty = true;
     }
+  }
 
-    if (existingBidGrid.length > 0) {
-      bidSheet.getRange(2, 1, existingBidGrid.length, 12).setValues(existingBidGrid);
-    }
+  if (existingBidGrid.length > 0 && bidGridDirty) {
+    bidSheet.getRange(2, 1, existingBidGrid.length, 12).setValues(existingBidGrid);
   }
 
   // 2) 사전규격공개 수집 (공사 / 물품 구분)
@@ -2645,7 +2659,7 @@ function sendDailyNewUpcomingEmail(summary) {
 
   const bidCnt = summary.newBids.length;
   const specCnt = summary.newSpecs.length;
-  const subject = `[나라장터 수집기 v5.6] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
+  const subject = `[나라장터 수집기 v5.7] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
 
   const lines = [
     `안녕하세요, 나라장터 일일 자동 수집 결과 새로운 대상 공고/사전규격이 등록되었습니다.`,
@@ -2737,7 +2751,7 @@ function backfillCorpBidTypes(silent = false) {
     if (seenBid.has(normKey)) continue;
     seenBid.add(normKey);
 
-    const bidType = typeByBidKey.get(normKey) || String(r[3] || "").trim();
+    const bidType = typeByBidKey.get(normKey) || String(r[1] || "").trim();
     const winBiz = formatBizRegNo(r[7]);
     const pBizs = String(r[9] || "").split(",").map(s => formatBizRegNo(s)).filter(isValidBizNo);
 
