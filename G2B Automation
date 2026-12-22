@@ -90,13 +90,14 @@ function onOpen() {
     .addItem("1단계: 개찰/낙찰 내역 병렬 수집 (자동 이어하기)", "step1_fetchOpeningResults")
     .addItem("2단계: Gemini AI 관련성 필터링 (자동 이어하기)", "step2_filterWithGemini")
     .addItem("3단계: 2_최종결과 병렬 Upsert (참가·낙찰·사업자·키워드)", "step3_fetchParticipants")
-    .addItem("4단계: 3_업체정보DB A~N 병렬 구축 (Upsert + 키워드집계)", "step4_fetchCorpProfiles")
+    .addItem("4단계: 3_업체정보DB A~S 병렬 구축 (Upsert + 키워드집계)", "step4_fetchCorpProfiles")
     .addSeparator()
     .addSubMenu(
-      ui.createMenu("🏷️ 키워드 백필/집계 (기존 데이터 유지)")
+      ui.createMenu("🏷️ 키워드/소재지 백필 (기존 데이터 유지)")
         .addItem("1) 1_개찰원본 K열 키워드 백필", "backfillKeywordsOnRawSheet")
         .addItem("2) 2_최종결과 M열 키워드 백필 (API 미사용)", "backfillKeywordsOnResultSheet")
         .addItem("3) 3_업체정보DB N열 키워드 집계 백필 (API 미사용)", "backfillKeywordsOnCorpSheet")
+        .addItem("4) 3_업체정보DB 광역자치단체 소재지 백필 (API 사용)", "backfillCorpRegions")
         .addItem("0) 3개 시트 키워드 일괄 백필·집계 실행", "backfillAllKeywordsPipeline")
     )
     .addSubMenu(
@@ -138,7 +139,8 @@ function setupSheets() {
     "STEP1_CHECKPOINT", "STEP1_DONE", "STEP1_CONFIG_HASH",
     "STEP1_COOLDOWN_UNTIL", "STEP2_COOLDOWN_UNTIL",
     "STEP3_COOLDOWN_UNTIL", "STEP4_COOLDOWN_UNTIL",
-    "STEP4_UNREGISTERED", "GEMINI_AUTH_INVALID"
+    "STEP4_UNREGISTERED", "GEMINI_AUTH_INVALID",
+    "CORP_REGION_BACKFILL_NEXT_ROW", "CORP_REGION_BACKFILL_UPDATED"
   ].forEach(k => props.deleteProperty(k));
 
   safeAlert("✅ [v5.8] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
@@ -192,7 +194,7 @@ function ensureCorpSheet(ss, clearExisting) {
     "사업자등록번호", "업체명", "대표자명", "대표 전화번호",
     "팩스번호", "본사 주소", "홈페이지 URL", "등록업종(면허)",
     "입찰역할구분", "입찰참여요약", "조회상태", "CRM 리드등급",
-    "최종갱신일시", "주요참여키워드"
+    "최종갱신일시", "주요참여키워드", "", "", "", "", "광역자치단체"
   ];
   let sheet = ss.getSheetByName("3_업체정보DB");
   if (!sheet) {
@@ -206,6 +208,7 @@ function ensureCorpSheet(ss, clearExisting) {
   } else if (!String(sheet.getRange("N1").getValue()).trim()) {
     sheet.getRange("N1").setValue("주요참여키워드").setFontWeight("bold").setBackground("#ceead6");
   }
+  sheet.getRange("S1").setValue("광역자치단체").setFontWeight("bold").setBackground("#ceead6");
   return sheet;
 }
 
@@ -1192,7 +1195,7 @@ function step3_fetchParticipants(autoContext) {
 }
 
 /* ============================================================================
- * [4단계 고속화: 3_업체정보DB(A~N열) 병렬 Upsert + N열 주요참여키워드 집계]
+ * [4단계 고속화: 3_업체정보DB(A~S열) 병렬 Upsert + N열 주요참여키워드 집계]
  * ============================================================================ */
 
 function step4_fetchCorpProfiles(autoContext) {
@@ -1215,11 +1218,11 @@ function step4_fetchCorpProfiles(autoContext) {
   const existingRowIdxMap = new Map();
 
   if (corpLastRow >= 2) {
-    const numCols = Math.max(corpSheet.getLastColumn(), 14);
+    const numCols = Math.max(corpSheet.getLastColumn(), 19);
     const rawCorpRows = corpSheet.getRange(2, 1, corpLastRow - 1, numCols).getValues();
     for (let r = 0; r < rawCorpRows.length; r++) {
       const normalized = [];
-      for (let c = 0; c < 14; c++) {
+      for (let c = 0; c < 19; c++) {
         normalized.push(c < rawCorpRows[r].length ? rawCorpRows[r][c] : "");
       }
       corpGrid.push(normalized);
@@ -1322,7 +1325,7 @@ function step4_fetchCorpProfiles(autoContext) {
 
   const flushCorpGrid = () => {
     if (dirtyCorp && corpGrid.length > 0) {
-      corpSheet.getRange(2, 1, corpGrid.length, 14).setValues(corpGrid);
+      corpSheet.getRange(2, 1, corpGrid.length, 19).setValues(corpGrid);
       dirtyCorp = false;
     }
   };
@@ -1373,6 +1376,7 @@ function step4_fetchCorpProfiles(autoContext) {
         const addrBase = String(bItem.adrs || bItem.bassAdrs || "").trim();
         const addrDetail = String(bItem.dtlAdrs || "").trim();
         const fullAddr = [addrBase, addrDetail].filter(Boolean).join(" ") || "정보없음";
+        const metropolitanRegion = getMetropolitanRegion(fullAddr);
         const homepage = String(bItem.hmpgeAdrs || bItem.hmpgAdrs || bItem.webSiteAdrs || "").trim() || "정보없음";
 
         let industryStr = "정보없음";
@@ -1396,6 +1400,9 @@ function step4_fetchCorpProfiles(autoContext) {
         const statusLabel = basicItems.length > 0 ? "완료" : "미등록업체";
         const kwSummary = formatKeywordCountsSummary(target.kwCounts);
         const finalKw = kwSummary !== "정보없음" ? kwSummary : (target.existingKwSummary || "정보없음");
+        const existingRow = target.gridIdx !== null && target.gridIdx !== undefined
+          ? corpGrid[target.gridIdx]
+          : [];
 
         const rowValues = [
           target.bizNo,
@@ -1411,7 +1418,12 @@ function step4_fetchCorpProfiles(autoContext) {
           statusLabel,
           target.crmGrade || "",
           nowStr,
-          finalKw
+          finalKw,
+          existingRow[14] || "",
+          existingRow[15] || "",
+          existingRow[16] || "",
+          existingRow[17] || "",
+          metropolitanRegion || existingRow[18] || "정보없음"
         ];
 
         if (target.gridIdx !== null && target.gridIdx !== undefined) {
@@ -1452,6 +1464,104 @@ function step4_fetchCorpProfiles(autoContext) {
     safeAlert(`✅ 4단계 완료! ${fetchedCount}개 업체 정보가 [3_업체정보DB] 시트에 반영되었습니다.`);
   }
   return "DONE";
+}
+
+function backfillCorpRegions() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) {
+    scheduleNextRun("backfillCorpRegions", 1);
+    Logger.log("⏳ 다른 파이프라인 실행 중이므로 업체 소재지 백필을 1분 뒤 재개합니다.");
+    return "LOCKED";
+  }
+
+  try {
+    clearTriggersByHandler("backfillCorpRegions");
+    const props = PropertiesService.getScriptProperties();
+    const corpSheet = ensureCorpSheet(SpreadsheetApp.getActiveSpreadsheet(), false);
+    const rowCount = Math.max(0, corpSheet.getLastRow() - 1);
+    if (rowCount === 0) {
+      props.deleteProperty("CORP_REGION_BACKFILL_NEXT_ROW");
+      props.deleteProperty("CORP_REGION_BACKFILL_UPDATED");
+      safeAlert("3_업체정보DB 시트에 백필할 업체가 없습니다.");
+      return "DONE";
+    }
+
+    const rows = corpSheet.getRange(2, 1, rowCount, 19).getValues();
+    const regions = rows.map(row => [String(row[18] || "").trim()]);
+    let cursor = Math.min(
+      rowCount,
+      Math.max(0, Number(props.getProperty("CORP_REGION_BACKFILL_NEXT_ROW") || "0"))
+    );
+    const startTime = Date.now();
+    const timeLimit = OPS_CONFIG.TIME_LIMIT_MS || CONFIG.TIME_LIMIT_MS;
+    const batchSize = Math.max(1, CONFIG.STEP4_BATCH || 8);
+    const basicUrl = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getPrcrmntCorpBasicInfo02";
+    const g2bKey = getFormattedG2bKey();
+    let updated = Number(props.getProperty("CORP_REGION_BACKFILL_UPDATED") || "0");
+
+    while (cursor < rowCount) {
+      if (Date.now() - startTime > timeLimit) {
+        props.setProperty("CORP_REGION_BACKFILL_NEXT_ROW", String(cursor));
+        scheduleNextRun("backfillCorpRegions", 1);
+        safeAlert(`⏳ 업체 소재지 백필 진행 중 (${cursor}/${rowCount}행 처리). 1분 뒤 자동 재개됩니다.`);
+        return "TIMEOUT";
+      }
+
+      const end = Math.min(cursor + batchSize, rowCount);
+      const targets = [];
+      for (let i = cursor; i < end; i++) {
+        const bizNo = formatBizRegNo(rows[i][0]);
+        if (!regions[i][0] && isValidBizNo(bizNo)) {
+          targets.push({ index: i, bizNo });
+        }
+      }
+
+      if (targets.length > 0) {
+        const requests = targets.map(target => {
+          const cleanDigits = target.bizNo.replace(/[^0-9]/g, "");
+          const common = `serviceKey=${g2bKey}&pageNo=1&inqryDiv=3&bizno=${cleanDigits}&type=json`;
+          return {
+            url: `${basicUrl}?${common}&numOfRows=10`,
+            muteHttpExceptions: true
+          };
+        });
+
+        try {
+          const responses = UrlFetchApp.fetchAll(requests);
+          for (let i = 0; i < targets.length; i++) {
+            const body = parseG2bHttpResponse(responses[i]);
+            const item = extractG2bItems(body)[0] || {};
+            const address = [item.adrs || item.bassAdrs, item.dtlAdrs]
+              .map(value => String(value || "").trim())
+              .filter(Boolean)
+              .join(" ");
+            regions[targets[i].index][0] = getMetropolitanRegion(address) || "정보없음";
+            if (regions[targets[i].index][0] !== "정보없음") updated++;
+          }
+        } catch (e) {
+          const message = `업체 소재지 백필 ${cursor + 2}~${end + 1}행 API 오류: ${e.message}`;
+          Logger.log(`❌ ${message}`);
+          throw new Error(message);
+        }
+
+        corpSheet.getRange(cursor + 2, 19, end - cursor, 1)
+          .setValues(regions.slice(cursor, end));
+        Utilities.sleep(CONFIG.STEP4_SLEEP_MS || 200);
+      }
+
+      cursor = end;
+      props.setProperty("CORP_REGION_BACKFILL_NEXT_ROW", String(cursor));
+      props.setProperty("CORP_REGION_BACKFILL_UPDATED", String(updated));
+    }
+
+    props.deleteProperty("CORP_REGION_BACKFILL_NEXT_ROW");
+    props.deleteProperty("CORP_REGION_BACKFILL_UPDATED");
+    Logger.log(`✅ 업체 광역자치단체 소재지 백필 완료 (${updated}개사 반영)`);
+    safeAlert(`✅ 3_업체정보DB 광역자치단체 소재지 백필 완료 (${updated}개사 반영)`);
+    return "DONE";
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /* ============================================================================
@@ -1740,6 +1850,9 @@ function syncMirrorSpreadsheet(silent = true) {
 
   const srcSs = SpreadsheetApp.getActiveSpreadsheet();
   const dstSs = SpreadsheetApp.openById(targetId);
+  if (MIRROR_CONFIG.SYNC_SHEETS.includes("3_업체정보DB")) {
+    ensureCorpSheet(srcSs, false);
+  }
 
   for (const sheetName of MIRROR_CONFIG.SYNC_SHEETS) {
     const srcSheet = srcSs.getSheetByName(sheetName);
@@ -1924,6 +2037,36 @@ function formatBizRegNo(rawBizNo) {
     return `${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`;
   }
   return String(rawBizNo || "").trim();
+}
+
+function getMetropolitanRegion(address) {
+  const normalized = String(address || "")
+    .replace(/\s+/g, "")
+    .replace(/^대한민국/, "");
+  const regions = [
+    ["서울특별시", ["서울특별시", "서울"]],
+    ["부산광역시", ["부산광역시", "부산"]],
+    ["대구광역시", ["대구광역시", "대구"]],
+    ["인천광역시", ["인천광역시", "인천"]],
+    ["광주광역시", ["광주광역시", "광주"]],
+    ["대전광역시", ["대전광역시", "대전"]],
+    ["울산광역시", ["울산광역시", "울산"]],
+    ["세종특별자치시", ["세종특별자치시", "세종시", "세종"]],
+    ["경기도", ["경기도", "경기"]],
+    ["강원특별자치도", ["강원특별자치도", "강원도", "강원"]],
+    ["충청북도", ["충청북도", "충북"]],
+    ["충청남도", ["충청남도", "충남"]],
+    ["전북특별자치도", ["전북특별자치도", "전라북도", "전북"]],
+    ["전라남도", ["전라남도", "전남"]],
+    ["경상북도", ["경상북도", "경북"]],
+    ["경상남도", ["경상남도", "경남"]],
+    ["제주특별자치도", ["제주특별자치도", "제주도", "제주"]]
+  ];
+
+  for (const [region, prefixes] of regions) {
+    if (prefixes.some(prefix => normalized.startsWith(prefix))) return region;
+  }
+  return "";
 }
 
 function extractG2bItems(body) {
