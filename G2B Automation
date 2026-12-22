@@ -1,0 +1,3118 @@
+/**
+ * ============================================================================
+ * [v5.6 통합판] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
+ * - 초기 적재: 1(병렬수집 + K열 키워드) → 2(AI분류) → 3(병렬 Upsert A~M) → 4(병렬 Upsert A~N)
+ * - 운영 전환: 매일 최근 N일 증분 수집 → AI분류 → Upsert → 키워드집계 → 공유시트 동적 미러링
+ * - 기존 적재/정제 데이터 및 수기 CRM 리드등급(L열) 무손실 보존
+ * - 신규 입찰공고/사전규격 수집 → 알림메일 발송
+ * ============================================================================
+ */
+const CONFIG = {
+  // 공공데이터포털(data.go.kr) 일반 인증키 (Encoding / Decoding 모두 자동 인식)
+  G2B_API_KEY: "KEY",
+
+  // Google AI Studio(aistudio.google.com)에서 발급받은 Gemini API 키
+  GEMINI_API_KEY: "KEY",
+
+  // 서버 측 검색 키워드 (낙찰정보 PPSSrch 오퍼레이션에 직접 전달)
+  KEYWORDS: ["냉동", "냉장", "저온저장", "냉동기", "칠러", "쇼케이스", "저장고", "유니트쿨러", "콜드체인"],
+
+  // 1차 룰 기반 제외어 (공고명에 포함 시 즉시 스킵)
+  EXCLUDE_KEYWORDS: [
+    "식자재", "급식", "부식", "냉동식품", "간식", "도시락", "식재료", "돈육", "계육", "우육",
+    "극저온", "헬륨", "반도체", "데이터센터", "닫힌 회로", "수술기", "분쇄기",
+    "오버홀", "오바홀", "분해정비", "분해점검",
+    "스프링쿨러", "방열문", "흡수식"
+  ],
+
+  // [초기 적재용] 전체 조회 기간 (YYYYMMDD 형식)
+  START_DATE: "20211210",
+  END_DATE: "20261210",
+
+  // 1회 최대 조회 일수 7일
+  MAX_DAYS_PER_CALL: 7,
+
+  // 구글 6분 제한 회피용 안전 실행 시간 (4분 20초)
+  TIME_LIMIT_MS: 260 * 1000,
+
+  // 1·3·4단계 병렬 청크 크기 및 청크 간 대기 시간(ms)
+  STEP1_BATCH: 5,
+  STEP1_SLEEP_MS: 350,
+  STEP3_BATCH: 8,
+  STEP3_SLEEP_MS: 300,
+  STEP4_BATCH: 5,
+  STEP4_SLEEP_MS: 300,
+
+  // 2단계 Gemini 배치 크기 및 호출 간 대기 시간(ms)
+  GEMINI_BATCH_SIZE: 15,
+  GEMINI_SLEEP_MS: 5000
+};
+
+/**
+ * [운영용 설정] 초기 적재 완료 후 매일 주기적으로 증분 수집하는 파라미터
+ */
+const OPS_CONFIG = {
+  // 실행일 기준 며칠 전부터 오늘까지 조회할지 (개찰 정정·지연 누락 방지용 5~7일 권장)
+  LOOKBACK_DAYS: 7,
+
+  // 매일 자동 실행할 시각 (24시간제 시/분, 한국 시간 기준)
+  DAILY_HOUR: 0,
+  DAILY_MINUTE: 5,
+
+  // 운영용 1회 실행 안전 한도 (초기 적재와 동일하게 260초)
+  TIME_LIMIT_MS: 260 * 1000,
+  // 일일 자동화 신규 입찰공고/사전규격 알림 수신 메일 (실행 계정 외 추가 수신처)
+  NOTIFY_EMAILS: ["이메일 "]
+};
+
+/**
+ * [동적 미러링 설정] 스크립트·API 키가 없는 공유용 스프레드시트 동기화 설정
+ */
+const MIRROR_CONFIG = {
+  // 동적 미러링을 받을 공유용 스프레드시트 ID (URL의 /d/ 와 /edit 사이의 문자열)
+  TARGET_SPREADSHEET_ID: "1SkuSpoV8eQuFpbp8sOcx_qWl2MzZcRsS_OwUhgQgjNc",
+
+  // 미러링할 탭 목록
+  SYNC_SHEETS: ["2_최종결과", "3_업체정보DB", "4_진행중_입찰공고", "5_사전규격공개"]
+};
+
+/**
+ * 스프레드시트 상단 전용 메뉴 생성 (초기 적재 + 운영 전환 통합 메뉴)
+ */
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu("❄️ 나라장터 수집기 v5.6")
+    .addItem("0. 시트 및 상태 전체 초기화 (주의: 데이터 삭제)", "setupSheets")
+    .addItem("0-1. API 연결 사전 진단 (필수)", "testAllApis")
+    .addSeparator()
+    .addItem("🚀 완전 무인 자동 실행 (1→2→3→4단계 + 완료 메일)", "runFullPipelineAuto")
+    .addSeparator()
+    .addItem("1단계: 개찰/낙찰 내역 병렬 수집 (자동 이어하기)", "step1_fetchOpeningResults")
+    .addItem("2단계: Gemini AI 관련성 필터링 (자동 이어하기)", "step2_filterWithGemini")
+    .addItem("3단계: 2_최종결과 병렬 Upsert (참가·낙찰·사업자·키워드)", "step3_fetchParticipants")
+    .addItem("4단계: 3_업체정보DB A~N 병렬 구축 (Upsert + 키워드집계)", "step4_fetchCorpProfiles")
+    .addSeparator()
+    .addSubMenu(
+      ui.createMenu("🏷️ 키워드 백필/집계 (기존 데이터 유지)")
+        .addItem("1) 1_개찰원본 K열 키워드 백필", "backfillKeywordsOnRawSheet")
+        .addItem("2) 2_최종결과 M열 키워드 백필 (API 미사용)", "backfillKeywordsOnResultSheet")
+        .addItem("3) 3_업체정보DB N열 키워드 집계 백필 (API 미사용)", "backfillKeywordsOnCorpSheet")
+        .addItem("0) 3개 시트 키워드 일괄 백필·집계 실행", "backfillAllKeywordsPipeline")
+    )
+    .addSubMenu(
+      ui.createMenu("♻️ 무손실 재반영(조건/코드 변경용)")
+        .addItem("1단계 체크포인트만 리셋 (1_개찰원본 유지)", "resetStep1CheckpointOnly")
+        .addItem("2단계 AI 전체 재분류 준비 (I열→대기, 기존 데이터 유지)", "requeueAllStep2ForReclassification")
+        .addItem("3단계 대상(TRUE) 전체 재수집 준비 (J열→N, 2_최종결과 Upsert)", "requeueAllStep3ForReprocess")
+        .addItem("4단계 미등록/오류 업체 재조회 준비 (K열→재조회)", "requeueFailedStep4Corps")
+    )
+    .addSubMenu(
+      ui.createMenu("⏱️ 운영 전환 및 일일 자동화")
+        .addItem("▶ 운영 파이프라인 지금 1회 실행", "ops_runDailyPipeline")
+        .addItem("⏰ 매일 자동 실행 트리거 등록/갱신", "ops_installDailyTrigger")
+        .addItem("⏹ 매일 자동 실행 트리거 해제", "ops_removeDailyTrigger")
+        .addSeparator()
+        .addItem("1) 최근 구간 공고만 수집 (1단계 증분)", "ops_step1_fetchRecent")
+        .addItem("2) 3_업체정보DB 키워드 집계만 최신화", "ops_refreshCorpKeywordsOnly")
+        .addItem("3) 공유용 시트 지금 미러링 동기화", "ops_syncMirrorManual")
+    )
+    .addSeparator()
+    .addItem("⏹ 실행 중인 자동 트리거 모두 중지", "clearAllTriggers")
+    .addItem("📊 3_업체정보DB 고도화 (O열 구분 + P~R열 우선순위)", "runCorpEnhancementAll")
+    .addToUi() ;
+}
+
+/**
+ * 0. 작업용 시트 3개(1_개찰원본, 2_최종결과, 3_업체정보DB) 생성·헤더 세팅 및 상태 초기화
+ */
+function setupSheets() {
+  clearAllTriggers(true);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  ensureRawSheet(ss, true);
+  ensureResultSheet(ss, true);
+  ensureCorpSheet(ss, true);
+
+  const props = PropertiesService.getScriptProperties();
+  [
+    "STEP1_CHECKPOINT", "STEP1_DONE", "STEP1_CONFIG_HASH",
+    "STEP1_COOLDOWN_UNTIL", "STEP2_COOLDOWN_UNTIL",
+    "STEP3_COOLDOWN_UNTIL", "STEP4_COOLDOWN_UNTIL",
+    "STEP4_UNREGISTERED", "GEMINI_AUTH_INVALID"
+  ].forEach(k => props.deleteProperty(k));
+
+  safeAlert("✅ [v5.6] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
+}
+
+function ensureRawSheet(ss, clearExisting) {
+  const headers = [
+    "입찰공고번호", "입찰공고차수", "구분(공사/물품)", "입찰명",
+    "발주기관명", "낙찰금액(원)", "낙찰업체명", "개찰일시",
+    "AI판별(대상여부)", "참가업체수집완료", "매칭키워드"
+  ];
+  let sheet = ss.getSheetByName("1_개찰원본");
+  if (!sheet) {
+    sheet = ss.insertSheet("1_개찰원본");
+  } else if (clearExisting) {
+    sheet.clear();
+  }
+  if (sheet.getLastRow() === 0 || clearExisting) {
+    sheet.appendRow(headers);
+    sheet.getRange("A1:K1").setFontWeight("bold").setBackground("#e8eaed");
+  } else if (!String(sheet.getRange("K1").getValue()).trim()) {
+    sheet.getRange("K1").setValue("매칭키워드").setFontWeight("bold").setBackground("#e8eaed");
+  }
+  return sheet;
+}
+
+function ensureResultSheet(ss, clearExisting) {
+  const headers = [
+    "입찰키", "구분(공사/물품)", "입찰명", "수요기관명",
+    "개찰일시", "낙찰금액(원)", "낙찰업체명", "낙찰업체 사업자번호",
+    "입찰참가업체명", "참가업체 사업자번호 목록", "AI판별", "최종갱신일시",
+    "매칭키워드"
+  ];
+  let sheet = ss.getSheetByName("2_최종결과");
+  if (!sheet) {
+    sheet = ss.insertSheet("2_최종결과");
+  } else if (clearExisting) {
+    sheet.clear();
+  }
+  if (sheet.getLastRow() === 0 || clearExisting) {
+    sheet.appendRow(headers);
+    sheet.getRange("A1:M1").setFontWeight("bold").setBackground("#d2e3fc");
+  } else if (!String(sheet.getRange("M1").getValue()).trim()) {
+    sheet.getRange("M1").setValue("매칭키워드").setFontWeight("bold").setBackground("#d2e3fc");
+  }
+  return sheet;
+}
+
+function ensureCorpSheet(ss, clearExisting) {
+  const headers = [
+    "사업자등록번호", "업체명", "대표자명", "대표 전화번호",
+    "팩스번호", "본사 주소", "홈페이지 URL", "등록업종(면허)",
+    "입찰역할구분", "입찰참여요약", "조회상태", "CRM 리드등급",
+    "최종갱신일시", "주요참여키워드"
+  ];
+  let sheet = ss.getSheetByName("3_업체정보DB");
+  if (!sheet) {
+    sheet = ss.insertSheet("3_업체정보DB");
+  } else if (clearExisting) {
+    sheet.clear();
+  }
+  if (sheet.getLastRow() === 0 || clearExisting) {
+    sheet.appendRow(headers);
+    sheet.getRange("A1:N1").setFontWeight("bold").setBackground("#ceead6");
+  } else if (!String(sheet.getRange("N1").getValue()).trim()) {
+    sheet.getRange("N1").setValue("주요참여키워드").setFontWeight("bold").setBackground("#ceead6");
+  }
+  return sheet;
+}
+
+/* ============================================================================
+ * [키워드 추출·백필·집계 유틸리티 (기존 데이터 무손실 보존)]
+ * ============================================================================ */
+
+function extractMatchedKeywords(title, searchKw, existingKwStr) {
+  const kwSet = new Set();
+  if (existingKwStr) {
+    String(existingKwStr)
+      .split(",")
+      .map(s => s.replace(/\(\d+\)$/, "").trim())
+      .filter(Boolean)
+      .forEach(k => kwSet.add(k));
+  }
+  if (searchKw && CONFIG.KEYWORDS.includes(searchKw)) {
+    kwSet.add(searchKw);
+  }
+  const cleanTitle = String(title || "");
+  for (const kw of CONFIG.KEYWORDS) {
+    if (cleanTitle.includes(kw)) kwSet.add(kw);
+  }
+  return Array.from(kwSet).join(", ");
+}
+
+function formatKeywordCountsSummary(countMap) {
+  if (!countMap || countMap.size === 0) return "정보없음";
+  return Array.from(countMap.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "ko"))
+    .map(([kw, cnt]) => `${kw}(${cnt})`)
+    .join(", ");
+}
+
+function backfillKeywordsOnRawSheet(silent = false) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ensureRawSheet(ss, false);
+  if (rawSheet.getLastRow() < 2) {
+    if (!silent) safeAlert("1_개찰원본 시트에 데이터가 없습니다.");
+    return 0;
+  }
+
+  const lastRow = rawSheet.getLastRow();
+  const numCols = Math.max(rawSheet.getLastColumn(), 11);
+  const values = rawSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  const out = [];
+  let count = 0;
+
+  for (let i = 0; i < values.length; i++) {
+    const kw = extractMatchedKeywords(values[i][3], "", values[i][10]);
+    out.push([kw]);
+    if (kw) count++;
+  }
+
+  rawSheet.getRange(2, 11, lastRow - 1, 1).setValues(out);
+  Logger.log(`✅ 1_개찰원본 K열 키워드 백필 완료 (${count}건)`);
+  if (!silent) safeAlert(`✅ 1_개찰원본 ${count}개 행의 K열(매칭키워드)을 채웠습니다.`);
+  return count;
+}
+
+function backfillKeywordsOnResultSheet(silent = false) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  const resultSheet = ensureResultSheet(ss, false);
+  if (!rawSheet || !resultSheet || rawSheet.getLastRow() < 2 || resultSheet.getLastRow() < 2) {
+    if (!silent) safeAlert("1_개찰원본 또는 2_최종결과 시트에 데이터가 없습니다.");
+    return 0;
+  }
+
+  const rawLastRow = rawSheet.getLastRow();
+  const rawNumCols = Math.max(rawSheet.getLastColumn(), 11);
+  const rawVals = rawSheet.getRange(2, 1, rawLastRow - 1, rawNumCols).getValues();
+  const kwByBidKey = new Map();
+
+  for (const r of rawVals) {
+    const bidNo = String(r[0] || "").trim();
+    const bidOrd = String(r[1] || "00").trim().padStart(2, "0");
+    if (!bidNo) continue;
+    const bidKey = `${bidNo}-${bidOrd}`;
+    const normKey = makeNormBidKey(bidNo, bidOrd);
+    const kw = extractMatchedKeywords(r[3], "", r[10]);
+    if (kw) kwByBidKey.set(normKey, kw);
+  }
+
+  const resLastRow = resultSheet.getLastRow();
+  const resNumCols = Math.max(resultSheet.getLastColumn(), 13);
+  const resVals = resultSheet.getRange(2, 1, resLastRow - 1, resNumCols).getValues();
+  const out = [];
+  let count = 0;
+
+  for (const r of resVals) {
+    const bidKey = String(r[0] || "").trim();
+    const p = bidKey.split("-");
+    const normResKey = p.length >= 2 ? makeNormBidKey(p[0], p[1]) : bidKey;
+    const title = String(r[2] || "");
+    const existingKw = String(r[12] || "");
+    const kw = kwByBidKey.get(normResKey) || extractMatchedKeywords(title, "", existingKw) || "정보없음";
+    out.push([kw]);
+    if (kw && kw !== "정보없음") count++;
+  }
+
+  resultSheet.getRange(2, 13, resLastRow - 1, 1).setValues(out);
+  Logger.log(`✅ 2_최종결과 M열 키워드 백필 완료 (${count}건)`);
+  if (!silent) safeAlert(`✅ 2_최종결과 ${out.length}개 행의 M열(매칭키워드)을 반영했습니다.`);
+  return out.length;
+}
+
+function backfillKeywordsOnCorpSheet(silent = false) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const resultSheet = ss.getSheetByName("2_최종결과");
+  const corpSheet = ensureCorpSheet(ss, false);
+  if (!resultSheet || !corpSheet || resultSheet.getLastRow() < 2 || corpSheet.getLastRow() < 2) {
+    if (!silent) safeAlert("2_최종결과 또는 3_업체정보DB 시트에 데이터가 없습니다.");
+    return 0;
+  }
+
+  const resLastRow = resultSheet.getLastRow();
+  const resLastCol = Math.max(resultSheet.getLastColumn(), 8);
+  const isV53OrLater = resLastCol >= 10 && String(resultSheet.getRange("A1").getValue()).includes("입찰키");
+  const resVals = resultSheet.getRange(2, 1, resLastRow - 1, Math.max(resLastCol, 13)).getValues();
+
+  const bizKwMap = new Map();
+  const addBizKeywords = (bizNo, kwStr) => {
+    if (!isValidBizNo(bizNo) || !kwStr || kwStr === "정보없음") return;
+    if (!bizKwMap.has(bizNo)) bizKwMap.set(bizNo, new Map());
+    const cm = bizKwMap.get(bizNo);
+    const kws = String(kwStr).split(",").map(s => s.replace(/\(\d+\)$/, "").trim()).filter(Boolean);
+    for (const k of kws) {
+      cm.set(k, (cm.get(k) || 0) + 1);
+    }
+  };
+
+  for (const r of resVals) {
+    const winBiz = isV53OrLater ? formatBizRegNo(r[7]) : formatBizRegNo(r[6]);
+    const pBizsRaw = isV53OrLater ? String(r[9] || "") : String(r[7] || "");
+    const kwStr = isV53OrLater ? String(r[12] || "") : "";
+
+    if (!kwStr || kwStr === "정보없음") continue;
+
+    if (isValidBizNo(winBiz)) addBizKeywords(winBiz, kwStr);
+    const pBizs = pBizsRaw === "정보없음" ? [] : pBizsRaw.split(",").map(s => formatBizRegNo(s));
+    for (const b of pBizs) {
+      if (isValidBizNo(b)) addBizKeywords(b, kwStr);
+    }
+  }
+
+  const corpLastRow = corpSheet.getLastRow();
+  const corpNumCols = Math.max(corpSheet.getLastColumn(), 14);
+  const corpVals = corpSheet.getRange(2, 1, corpLastRow - 1, corpNumCols).getValues();
+  const out = [];
+  let updated = 0;
+
+  for (const r of corpVals) {
+    const bizNo = formatBizRegNo(r[0]);
+    const existingSummary = String(r[13] || "").trim();
+    const summary = formatKeywordCountsSummary(bizKwMap.get(bizNo));
+    const finalVal = summary !== "정보없음" ? summary : (existingSummary || "정보없음");
+    out.push([finalVal]);
+    if (finalVal !== "정보없음") updated++;
+  }
+
+  corpSheet.getRange(2, 14, corpLastRow - 1, 1).setValues(out);
+  Logger.log(`✅ 3_업체정보DB N열 키워드 집계 백필 완료 (${updated}개사)`);
+  if (!silent) safeAlert(`✅ 3_업체정보DB ${out.length}개 업체의 N열(주요참여키워드)을 집계·반영했습니다.`);
+  return out.length;
+}
+
+function backfillAllKeywordsPipeline() {
+  const c1 = backfillKeywordsOnRawSheet(true);
+  const c2 = backfillKeywordsOnResultSheet(true);
+  const c3 = backfillKeywordsOnCorpSheet(true);
+  safeAlert(`✅ 3개 시트 키워드 일괄 반영 완료\n- 1_개찰원본(K열): ${c1}건\n- 2_최종결과(M열): ${c2}건\n- 3_업체정보DB(N열): ${c3}개사`);
+}
+
+/* ============================================================================
+ * [무손실 재반영 유틸리티 (기존 데이터 삭제 없이 조건/코드 변경 반영)]
+ * ============================================================================ */
+
+function resetStep1CheckpointOnly(silent = false) {
+  const props = PropertiesService.getScriptProperties();
+  ["STEP1_CHECKPOINT", "STEP1_DONE", "STEP1_COOLDOWN_UNTIL"].forEach(k => props.deleteProperty(k));
+  props.setProperty("STEP1_CONFIG_HASH", computeStep1ConfigHash());
+  Logger.log("✅ 1단계 체크포인트만 초기화되었습니다. (기존 시트 데이터는 유지됨)");
+  if (!silent) {
+    safeAlert("✅ 1단계 체크포인트만 초기화되었습니다.\n기존 [1_개찰원본] 데이터는 유지되며, 변경된 키워드/기간의 신규 건만 중복 없이 추가 수집됩니다.");
+  }
+}
+
+function requeueAllStep2ForReclassification() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  if (!rawSheet || rawSheet.getLastRow() < 2) {
+    safeAlert("1_개찰원본 시트에 재분류할 데이터가 없습니다.");
+    return;
+  }
+
+  const lastRow = rawSheet.getLastRow();
+  const rangeIJ = rawSheet.getRange(2, 9, lastRow - 1, 2);
+  const valsIJ = rangeIJ.getValues();
+  let count = 0;
+
+  for (let i = 0; i < valsIJ.length; i++) {
+    if (String(valsIJ[i][0] || "").trim() !== "") {
+      valsIJ[i][0] = "대기";
+      valsIJ[i][1] = "N";
+      count++;
+    }
+  }
+  rangeIJ.setValues(valsIJ);
+  PropertiesService.getScriptProperties().deleteProperty("STEP2_COOLDOWN_UNTIL");
+
+  Logger.log(`✅ 2단계 재분류 준비 완료: ${count}개 행 I열='대기', J열='N'`);
+  safeAlert(`✅ ${count}개 행을 2단계 재분류 대기로 전환했습니다.\n기존 시트 데이터는 지워지지 않았으며, 3단계 실행 시 [2_최종결과]에 중복 없이 Upsert됩니다.`);
+}
+
+function requeueAllStep3ForReprocess() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  if (!rawSheet || rawSheet.getLastRow() < 2) {
+    safeAlert("1_개찰원본 시트에 데이터가 없습니다.");
+    return;
+  }
+
+  const lastRow = rawSheet.getLastRow();
+  const rangeIJ = rawSheet.getRange(2, 9, lastRow - 1, 2);
+  const valsIJ = rangeIJ.getValues();
+  let count = 0;
+
+  for (let i = 0; i < valsIJ.length; i++) {
+    if (valsIJ[i][0] === "대상(TRUE)") {
+      valsIJ[i][1] = "N";
+      count++;
+    }
+  }
+  rangeIJ.setValues(valsIJ);
+  PropertiesService.getScriptProperties().deleteProperty("STEP3_COOLDOWN_UNTIL");
+
+  Logger.log(`✅ 3단계 재수집 준비 완료: ${count}개 대상 행 J열='N'`);
+  safeAlert(`✅ 대상(TRUE) ${count}개 행의 수집 상태를 'N'으로 전환했습니다.\n[2_최종결과]는 지우지 않고 기존 행을 갱신(Upsert)하므로 중복 행이 생기지 않습니다.`);
+}
+
+function requeueFailedStep4Corps() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const corpSheet = ss.getSheetByName("3_업체정보DB");
+  if (!corpSheet || corpSheet.getLastRow() < 2) {
+    safeAlert("3_업체정보DB 시트에 데이터가 없습니다.");
+    return;
+  }
+
+  const lastRow = corpSheet.getLastRow();
+  const statusRange = corpSheet.getRange(2, 11, lastRow - 1, 1);
+  const statusVals = statusRange.getValues();
+  let count = 0;
+
+  for (let i = 0; i < statusVals.length; i++) {
+    const st = String(statusVals[i][0] || "").trim();
+    if (st === "미등록업체" || st === "오류") {
+      statusVals[i][0] = "재조회대기";
+      count++;
+    }
+  }
+  statusRange.setValues(statusVals);
+  PropertiesService.getScriptProperties().deleteProperty("STEP4_COOLDOWN_UNTIL");
+
+  Logger.log(`✅ 4단계 재조회 준비 완료: ${count}개 업체 상태 '재조회대기'로 전환`);
+  safeAlert(`✅ '미등록업체'/'오류' ${count}개 업체를 재조회 대기로 전환했습니다.\n기존 행과 [CRM 리드등급] 값은 그대로 유지되며 해당 행만 갱신됩니다.`);
+}
+
+/* ============================================================================
+ * [0-1. API 연결 사전 진단]
+ * ============================================================================ */
+
+function testAllApis() {
+  const results = [];
+
+  try {
+    const url = "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoThngPPSSrch";
+    const params = [
+      `serviceKey=${getFormattedG2bKey()}`,
+      `pageNo=1`,
+      `numOfRows=1`,
+      `type=json`,
+      `inqryDiv=1`,
+      `inqryBgnDt=202612010000`,
+      `inqryEndDt=202612072359`,
+      `bidNtceNm=${encodeURIComponent("냉동")}`
+    ].join("&");
+    const body = fetchG2bJson(`${url}?${params}`);
+    results.push(`✅ 1·3단계 낙찰정보(PPSSrch): 정상 (테스트 구간 ${body.totalCount || 0}건 조회됨)`);
+  } catch (e) {
+    results.push(`❌ 1·3단계 낙찰정보(PPSSrch) 오류: ${e.message}`);
+  }
+
+  try {
+    const url = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getPrcrmntCorpBasicInfo02";
+    const params = [
+      `serviceKey=${getFormattedG2bKey()}`,
+      `pageNo=1`,
+      `numOfRows=1`,
+      `type=json`,
+      `inqryDiv=3`,
+      `bizno=1208147521`
+    ].join("&");
+    fetchG2bJson(`${url}?${params}`);
+    results.push(`✅ 4단계 사용자정보(UsrInfoService02): 정상`);
+  } catch (e) {
+    results.push(`⚠️ 4단계 사용자정보(UsrInfoService02) 미연동/오류: ${e.message}\n   (※ data.go.kr에서 '조달청_나라장터 사용자정보 서비스' 활용신청 필요)`);
+  }
+
+  try {
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${CONFIG.GEMINI_API_KEY.trim()}`;
+    const res = UrlFetchApp.fetch(geminiUrl, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify({ contents: [{ parts: [{ text: "OK" }] }] }),
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() === 200) {
+      results.push(`✅ 2단계 Gemini API (gemini-3.5-flash-lite): 정상`);
+    } else {
+      results.push(`❌ 2단계 Gemini API 오류 (HTTP ${res.getResponseCode()}): ${res.getContentText().substring(0, 150)}`);
+    }
+  } catch (e) {
+    results.push(`❌ 2단계 Gemini API 오류: ${e.message}`);
+  }
+
+  safeAlert("[v5.6 API 사전 진단 결과]\n\n" + results.join("\n\n"));
+}
+
+/* ============================================================================
+ * [1단계 고속화: 개찰/낙찰 내역 병렬 수집 + K열 매칭키워드 누적]
+ * ============================================================================ */
+
+function step1_fetchOpeningResults(autoContext) {
+  const isAuto = !!(autoContext && autoContext.isAuto);
+  const startTime = isAuto ? autoContext.startTime : Date.now();
+  const timeLimit = (autoContext && autoContext.timeLimitMs) || CONFIG.TIME_LIMIT_MS;
+  if (!isAuto) clearTriggersByHandler("step1_fetchOpeningResults");
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  if (!rawSheet) {
+    if (!isAuto) safeAlert("먼저 [0. 시트 및 상태 전체 초기화]를 실행해주세요.");
+    return "ERROR";
+  }
+  ensureRawSheet(ss, false);
+
+  const props = PropertiesService.getScriptProperties();
+  const currentHash = computeStep1ConfigHash();
+  const savedHash = props.getProperty("STEP1_CONFIG_HASH");
+  if (savedHash && savedHash !== currentHash) {
+    Logger.log("🔄 1단계 검색 조건 변경 감지 -> 기존 데이터 유지한 채 체크포인트 리셋");
+    props.setProperty("STEP1_CHECKPOINT", "0");
+    props.deleteProperty("STEP1_DONE");
+    props.deleteProperty("STEP1_COOLDOWN_UNTIL");
+    props.setProperty("STEP1_CONFIG_HASH", currentHash);
+  } else if (!savedHash) {
+    props.setProperty("STEP1_CONFIG_HASH", currentHash);
+  }
+
+  const existingRowMap = new Map();
+  const lastRow = rawSheet.getLastRow();
+  const existingGrid = [];
+
+  if (lastRow >= 2) {
+    const numCols = Math.max(rawSheet.getLastColumn(), 11);
+    const loaded = rawSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    for (let r = 0; r < loaded.length; r++) {
+      const normalized = [];
+      for (let c = 0; c < 11; c++) {
+        normalized.push(c < loaded[r].length ? loaded[r][c] : "");
+      }
+      existingGrid.push(normalized);
+
+      const k = makeNormBidKey(normalized[0], normalized[1]);
+      if (k && !existingRowMap.has(k)) {
+        existingRowMap.set(k, { gridIdx: r, kw: String(normalized[10] || "") });
+      }
+    }
+  }
+
+  const endpoints = [
+    { type: "공사", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoCnstwkPPSSrch" },
+    { type: "물품", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoThngPPSSrch" }
+  ];
+
+  const dateRanges = splitDateRangeByDays(CONFIG.START_DATE, CONFIG.END_DATE, CONFIG.MAX_DAYS_PER_CALL);
+  const taskQueue = [];
+  for (const ep of endpoints) {
+    for (const kw of CONFIG.KEYWORDS) {
+      for (const range of dateRanges) {
+        taskQueue.push({ type: ep.type, url: ep.url, keyword: kw, start: range.start, end: range.end });
+      }
+    }
+  }
+
+  const savedIdx = Number(props.getProperty("STEP1_CHECKPOINT") || "0");
+  if (savedIdx >= taskQueue.length) {
+    props.setProperty("STEP1_DONE", "true");
+    if (!isAuto) safeAlert("✅ 1단계 전체 기간 수집이 이미 완료되었습니다.");
+    return "DONE";
+  }
+
+  let appendBuffer = [];
+  let dirtyExistingKw = false;
+  let totalAdded = 0;
+
+  const flushBuffer = () => {
+    if (dirtyExistingKw && existingGrid.length > 0) {
+      const kwOnlyCol = existingGrid.map(r => [r[10]]);
+      rawSheet.getRange(2, 11, existingGrid.length, 1).setValues(kwOnlyCol);
+      dirtyExistingKw = false;
+    }
+
+    if (appendBuffer.length > 0) {
+      const startAppendRow = rawSheet.getLastRow() + 1;
+      rawSheet.getRange(startAppendRow, 1, appendBuffer.length, 11).setValues(appendBuffer);
+      for (let a = 0; a < appendBuffer.length; a++) {
+        const row = appendBuffer[a];
+        const k = makeNormBidKey(row[0], row[1]);
+        existingRowMap.set(k, { gridIdx: existingGrid.length, kw: String(row[10] || "") });
+        existingGrid.push(row);
+      }
+      totalAdded += appendBuffer.length;
+      appendBuffer = [];
+    }
+  };
+
+  const processItemsForTask = (task, items) => {
+    for (const item of items) {
+      const bidNo = String(item.bidNtceNo || "").trim();
+      const bidOrd = String(item.bidNtceOrd || "00").trim().padStart(2, "0");
+      if (!bidNo) continue;
+
+      const uniqueKey = makeNormBidKey(bidNo, bidOrd);
+      const title = String(item.bidNtceNm || "").trim();
+      if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) continue;
+
+      if (existingRowMap.has(uniqueKey)) {
+        const info = existingRowMap.get(uniqueKey);
+        const mergedKw = extractMatchedKeywords(title, task.keyword, info.kw);
+        if (mergedKw && mergedKw !== info.kw) {
+          info.kw = mergedKw;
+          if (info.gridIdx !== null && info.gridIdx !== undefined && existingGrid[info.gridIdx]) {
+            existingGrid[info.gridIdx][10] = mergedKw;
+            dirtyExistingKw = true;
+          }
+        }
+        continue;
+      }
+
+      let winner = "유찰/미확정";
+      let amount = 0;
+      if (item.opengCorpInfo) {
+        const parts = String(item.opengCorpInfo).split("^");
+        if (parts[0] && parts[0].trim()) winner = parts[0].trim();
+        if (parts[3] && !isNaN(Number(parts[3]))) amount = Number(parts[3]);
+      }
+
+      const matchedKw = extractMatchedKeywords(title, task.keyword, "");
+      existingRowMap.set(uniqueKey, { gridIdx: null, kw: matchedKw });
+      appendBuffer.push([
+        bidNo, bidOrd, task.type, title,
+        item.dminsttNm || item.ntceInsttNm || "",
+        amount, winner, item.opengDt || "", "대기", "N", matchedKw
+      ]);
+    }
+  };
+
+  const batchSize = CONFIG.STEP1_BATCH || 8;
+  const g2bKey = getFormattedG2bKey();
+
+  for (let i = savedIdx; i < taskQueue.length; i += batchSize) {
+    if (Date.now() - startTime > timeLimit) {
+      flushBuffer();
+      props.setProperty("STEP1_CHECKPOINT", String(i));
+      const pct = Math.round((i / taskQueue.length) * 100);
+      Logger.log(`[1단계 일시정지] 진행률 ${pct}% (${i}/${taskQueue.length}), 이번 회차 ${totalAdded}건 추가.`);
+      if (!isAuto) {
+        scheduleNextRun("step1_fetchOpeningResults", 1);
+        safeAlert(`⏳ 1단계 진행 중 (${pct}% 완료, 이번 회차 ${totalAdded}건 추가)\n1분 뒤 자동 재개됩니다.`);
+      }
+      return "TIMEOUT";
+    }
+
+    const chunkTasks = taskQueue.slice(i, i + batchSize);
+    const reqs = chunkTasks.map(task => {
+      const qs = [
+        `serviceKey=${g2bKey}`,
+        `pageNo=1`,
+        `numOfRows=100`,
+        `type=json`,
+        `inqryDiv=1`,
+        `inqryBgnDt=${task.start}0000`,
+        `inqryEndDt=${task.end}2359`,
+        `bidNtceNm=${encodeURIComponent(task.keyword)}`
+      ].join("&");
+      return { url: `${task.url}?${qs}`, muteHttpExceptions: true };
+    });
+
+    try {
+      const responses = UrlFetchApp.fetchAll(reqs);
+
+      for (let t = 0; t < chunkTasks.length; t++) {
+        const task = chunkTasks[t];
+        const body = parseG2bHttpResponse(responses[t]);
+        const items = extractG2bItems(body);
+        if (items.length === 0) continue;
+
+        processItemsForTask(task, items);
+
+        const totalCount = Number(body.totalCount || 0);
+        let pageNo = 2;
+        while ((pageNo - 1) * 100 < totalCount) {
+          const extraQs = [
+            `serviceKey=${g2bKey}`,
+            `pageNo=${pageNo}`,
+            `numOfRows=100`,
+            `type=json`,
+            `inqryDiv=1`,
+            `inqryBgnDt=${task.start}0000`,
+            `inqryEndDt=${task.end}2359`,
+            `bidNtceNm=${encodeURIComponent(task.keyword)}`
+          ].join("&");
+          const extraBody = fetchG2bJson(`${task.url}?${extraQs}`);
+          const extraItems = extractG2bItems(extraBody);
+          if (extraItems.length === 0) break;
+          processItemsForTask(task, extraItems);
+          pageNo++;
+          Utilities.sleep(80);
+        }
+      }
+
+      if (appendBuffer.length >= 200 || dirtyExistingKw) {
+        flushBuffer();
+      }
+      Utilities.sleep(CONFIG.STEP1_SLEEP_MS || 220);
+
+    } catch (e) {
+      flushBuffer();
+      props.setProperty("STEP1_CHECKPOINT", String(i));
+      const msg = String(e.message || "");
+      const is429 = msg.includes("429") || msg.includes("LIMITED_NUMBER");
+      Logger.log(`❌ 1단계 병렬 배치 중단 (index ${i}): ${msg}`);
+      if (!isAuto) {
+        clearTriggersByHandler("step1_fetchOpeningResults");
+        safeAlert(`❌ 1단계 API 오류로 중단됨:\n${msg}`);
+      }
+      return is429 ? "BLOCKED_429" : "ERROR";
+    }
+  }
+
+  flushBuffer();
+  props.setProperty("STEP1_CHECKPOINT", String(taskQueue.length));
+  props.setProperty("STEP1_DONE", "true");
+  Logger.log(`✅ 1단계 전체 완료 (이번 회차 ${totalAdded}건 추가)`);
+  if (!isAuto) safeAlert(`✅ 1단계 전체 완료 (이번 회차 ${totalAdded}건 추가)`);
+  return "DONE";
+}
+
+/* ============================================================================
+ * [2단계: Gemini AI 배치 필터링]
+ * ============================================================================ */
+
+function step2_filterWithGemini(autoContext) {
+  const isAuto = !!(autoContext && autoContext.isAuto);
+  const startTime = isAuto ? autoContext.startTime : Date.now();
+  const timeLimit = (autoContext && autoContext.timeLimitMs) || CONFIG.TIME_LIMIT_MS;
+  if (!isAuto) clearTriggersByHandler("step2_filterWithGemini");
+
+  const apiKey = String(CONFIG.GEMINI_API_KEY || "").trim();
+  if (!apiKey || apiKey === "KEY") {
+    Logger.log("❌ 2단계 중단: CONFIG.GEMINI_API_KEY가 설정되지 않았습니다.");
+    if (!isAuto) safeAlert("❌ CONFIG.GEMINI_API_KEY를 유효한 키로 먼저 입력해주세요.");
+    return "AUTH_ERROR";
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  if (!rawSheet) return "ERROR";
+
+  const lastRow = rawSheet.getLastRow();
+  if (lastRow < 2) return "DONE";
+
+  const dataRange = rawSheet.getRange(2, 1, lastRow - 1, 10);
+  const values = dataRange.getValues();
+
+  const pendingIndices = [];
+  for (let i = 0; i < values.length; i++) {
+    if (String(values[i][8] || "").trim() === "대기") pendingIndices.push(i);
+  }
+  if (pendingIndices.length === 0) return "DONE";
+
+  const batchSize = CONFIG.GEMINI_BATCH_SIZE || 20;
+  let processedCount = 0;
+
+  for (let b = 0; b < pendingIndices.length; b += batchSize) {
+    if (Date.now() - startTime > timeLimit) {
+      dataRange.setValues(values);
+      Logger.log(`[2단계 일시정지] ${processedCount}/${pendingIndices.length}건 처리 후 저장 완료.`);
+      if (!isAuto) {
+        scheduleNextRun("step2_filterWithGemini", 1);
+        safeAlert(`⏳ 2단계 진행 중 (${processedCount}/${pendingIndices.length}건 처리)\n1분 뒤 자동 재개됩니다.`);
+      }
+      return "TIMEOUT";
+    }
+
+    const chunkIndices = pendingIndices.slice(b, b + batchSize);
+    const promptItems = chunkIndices.map(idx => ({
+      rowIdx: idx,
+      type: values[idx][2],
+      title: values[idx][3],
+      instt: values[idx][4],
+      amount: values[idx][5],
+      winner: values[idx][6]
+    }));
+
+    const prompt = `
+너는 공공입찰(나라장터) 데이터 분류 전문가다.
+아래 입찰 목록의 공고명(title), 구분(type), 발주기관(instt), 금액(amount), 낙찰업체명(winner)을 종합해 판별하라.
+
+[대상(isTarget = true) 기준]
+- 냉동/냉장 설비, 저온저장고, 냉동기, 칠러, 유니트쿨러, 쇼케이스, 콜드체인, 공조냉동 공사 및 관련 기기·부품의 구매·설치·교체
+- 냉동·냉장용 기계/설비 신설 및 교체, 냉동·냉장 탑차 제작·구매
+- 병원·보건소·연구실용 초저온냉동고(Deep Freezer), 혈액냉장고, 백신·시약 냉장고 구매·설치
+
+[제외(isTarget = false) 기준]
+- 헬륨(He)·액체헬륨을 사용하는 극저온(Cryogenic) 냉동기·냉장고 및 초전도·양자·반도체 공정용 극저온 장비
+- 흡수식 냉동기가 언급된 건
+- 식자재, 급식, 농수축산물, 냉동식품 납품
+- 단순 정비, 수리, 유지보수, 세척, 냉매 충전 및 단순 소모품 구매
+- 일반 건축, 토목, 전기, 소방 공사 중 냉동/냉장이 부수적으로 언급된 건
+- 가정용 일반 냉장고·김치냉장고 단순 구매
+
+[판별 예시]
+- "농산물 저온저장고 냉동기 및 유니트쿨러 교체공사" (낙찰: OO냉동설비) -> isTarget: true
+- "혈액원 혈액냉장고 및 초저온냉동고 구매설치" (낙찰: OO메디칼) -> isTarget: true
+- "액체헬륨 기반 극저온 냉동기(Cryocooler) 구매" (낙찰: OO사이언스) -> isTarget: false
+- "저온저장고 냉동기 정기점검 및 정비·수리 용역" (낙찰: OO엔지니어링) -> isTarget: false
+- "학교 급식용 냉동수산물 납품" (낙찰: OO식품유통) -> isTarget: false
+
+[입력 데이터]
+${JSON.stringify(promptItems)}
+`;
+
+    try {
+      const payload = {
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                rowIdx: { type: "INTEGER" },
+                isTarget: { type: "BOOLEAN" }
+              },
+              required: ["rowIdx", "isTarget"]
+            }
+          }
+        }
+      };
+
+      const res = fetchGeminiWithRetry(payload, apiKey);
+      const code = res.getResponseCode();
+      if (code !== 200) {
+        throw new Error(`HTTP ${code} - ${res.getContentText().substring(0, 200)}`);
+      }
+
+      const resJson = JSON.parse(res.getContentText());
+      const rawText = resJson?.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
+      const results = JSON.parse(rawText);
+
+      for (const r of results) {
+        if (values[r.rowIdx]) {
+          values[r.rowIdx][8] = r.isTarget ? "대상(TRUE)" : "제외(FALSE)";
+          processedCount++;
+        }
+      }
+      dataRange.setValues(values);
+      Utilities.sleep(CONFIG.GEMINI_SLEEP_MS || 4500);
+
+    } catch (e) {
+      dataRange.setValues(values);
+      const msg = String(e.message || "");
+      const isAuth = msg.includes("401") || msg.includes("API key not valid") || msg.includes("UNAUTHENTICATED");
+      const is429 = msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
+      Logger.log(`❌ 2단계 Gemini 중단: ${msg}`);
+
+      if (!isAuto) {
+        clearTriggersByHandler("step2_filterWithGemini");
+        safeAlert(`❌ 2단계 Gemini API 오류로 중단됨:\n${msg}`);
+      }
+      if (isAuth) return "AUTH_ERROR";
+      return is429 ? "BLOCKED_429" : "ERROR";
+    }
+  }
+
+  dataRange.setValues(values);
+  Logger.log(`✅ 2단계 현재 대기분 필터링 완료 (${processedCount}건)`);
+  if (!isAuto) safeAlert(`✅ 2단계(Gemini AI 필터링)가 완료되었습니다 (${processedCount}건).`);
+  return "DONE";
+}
+
+function fetchGeminiWithRetry(payload, apiKey) {
+  const models = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite"
+  ];
+  const options = {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  };
+
+  let lastRes = null;
+
+  for (let m = 0; m < models.length; m++) {
+    const model = models[m];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const res = UrlFetchApp.fetch(url, options);
+      lastRes = res;
+      const code = res.getResponseCode();
+
+      if (code === 200) return res;
+      if (code === 401) return res;
+
+      if (code === 503 || code === 500 || code === 504) {
+        const waitMs = Math.pow(2, attempt) * 1000 + Math.floor(Math.random() * 500);
+        Logger.log(`[${model}] HTTP ${code} 일시 과부하 - ${waitMs}ms 대기 후 재시도 (${attempt}/4)`);
+        Utilities.sleep(waitMs);
+        continue;
+      }
+
+      if (code === 429) {
+        Logger.log(`[${model}] HTTP 429 속도/할당량 제한 -> 다음 예비 모델로 전환합니다.`);
+        break;
+      }
+
+      if (code === 404) {
+        Logger.log(`[${model}] HTTP 404 모델 미지원 -> 다음 예비 모델로 전환합니다.`);
+        break;
+      }
+
+      return res;
+    }
+  }
+
+  if (lastRes) return lastRes;
+  throw new Error("모든 예비 모델 호출에 실패했습니다.");
+}
+
+/* ============================================================================
+ * [3단계 고속화: 2_최종결과(A~M열) 병렬 Upsert + M열 매칭키워드 반영]
+ * ============================================================================ */
+
+function step3_fetchParticipants(autoContext) {
+  const isAuto = !!(autoContext && autoContext.isAuto);
+  const startTime = isAuto ? autoContext.startTime : Date.now();
+  const timeLimit = (autoContext && autoContext.timeLimitMs) || CONFIG.TIME_LIMIT_MS;
+  if (!isAuto) clearTriggersByHandler("step3_fetchParticipants");
+
+  const props = PropertiesService.getScriptProperties();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  if (!rawSheet || rawSheet.getLastRow() < 2) return "DONE";
+
+  const resultSheet = ensureResultSheet(ss, false);
+
+  const resLastRow = resultSheet.getLastRow();
+  const resGrid = resLastRow >= 2 ? resultSheet.getRange(2, 1, resLastRow - 1, 13).getValues() : [];
+  const existingRowIdxMap = new Map();
+  for (let r = 0; r < resGrid.length; r++) {
+    const rawK = String(resGrid[r][0] || "").trim();
+    const p = rawK.split("-");
+    const k = p.length >= 2 ? makeNormBidKey(p[0], p[1]) : rawK;
+    if (k && !existingRowIdxMap.has(k)) {
+      existingRowIdxMap.set(k, r);
+    }
+  }
+
+  const lastRow = rawSheet.getLastRow();
+  const rawNumCols = Math.max(rawSheet.getLastColumn(), 11);
+  const rawRangeJ = rawSheet.getRange(2, 10, lastRow - 1, 1);
+  const rawValues = rawSheet.getRange(2, 1, lastRow - 1, rawNumCols).getValues();
+
+  const targetIndices = [];
+  for (let i = 0; i < rawValues.length; i++) {
+    const row = rawValues[i];
+    if (row[8] !== "대상(TRUE)" || row[9] === "Y") continue;
+    const winnerName = String(row[6] || "").trim();
+    if (!winnerName || winnerName.includes("유찰") || winnerName.includes("미확정")) {
+      rawValues[i][9] = "Y";
+      continue;
+    }
+    targetIndices.push(i);
+  }
+
+  let dirtyResult = false;
+  let processedCount = 0;
+  let hasTimeout = false;
+  const bidNoCache = new Map();
+  const nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Seoul", "yyyy-MM-dd HH:mm");
+
+  const flushStep3 = () => {
+    if (dirtyResult && resGrid.length > 0) {
+      resultSheet.getRange(2, 1, resGrid.length, 13).setValues(resGrid);
+      dirtyResult = false;
+    }
+    rawRangeJ.setValues(rawValues.map(r => [r[9]]));
+  };
+
+  const batchSize = CONFIG.STEP3_BATCH || 12;
+  const baseUrl = "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoOpengCompt";
+  const g2bKey = getFormattedG2bKey();
+
+  for (let c = 0; c < targetIndices.length; c += batchSize) {
+    if (Date.now() - startTime > timeLimit) {
+      flushStep3();
+      hasTimeout = true;
+      Logger.log(`[3단계 일시정지] 이번 회차 ${processedCount}건 고속 Upsert 저장 완료.`);
+      if (!isAuto) {
+        scheduleNextRun("step3_fetchParticipants", 1);
+        safeAlert(`⏳ 3단계 진행 중 (이번 회차 ${processedCount}건 저장)\n1분 뒤 자동 재개됩니다.`);
+      }
+      return "TIMEOUT";
+    }
+
+    const chunk = targetIndices.slice(c, c + batchSize);
+    const reqList = [];
+    const reqBidNos = [];
+
+    for (const idx of chunk) {
+      const bidNo = String(rawValues[idx][0] || "").trim();
+      if (!bidNoCache.has(bidNo) && !reqBidNos.includes(bidNo)) {
+        reqBidNos.push(bidNo);
+        reqList.push({
+          url: `${baseUrl}?serviceKey=${g2bKey}&pageNo=1&numOfRows=100&type=json&inqryDiv=4&bidNtceNo=${encodeURIComponent(bidNo)}`,
+          muteHttpExceptions: true
+        });
+      }
+    }
+
+    if (reqList.length > 0) {
+      try {
+        const responses = UrlFetchApp.fetchAll(reqList);
+        for (let r = 0; r < responses.length; r++) {
+          const body = parseG2bHttpResponse(responses[r]);
+          bidNoCache.set(reqBidNos[r], extractG2bItems(body));
+        }
+        Utilities.sleep(CONFIG.STEP3_SLEEP_MS || 200);
+      } catch (e) {
+        flushStep3();
+        const msg = String(e.message || "");
+        Logger.log(`❌ 3단계 병렬 배치 중단: ${msg}`);
+
+        if (msg.includes("429") || msg.includes("LIMITED_NUMBER")) {
+          props.setProperty("STEP3_COOLDOWN_UNTIL", String(getNextMidnightMs()));
+          if (!isAuto) {
+            clearTriggersByHandler("step3_fetchParticipants");
+            safeAlert(`⚠️ 3단계 일일 한도(429)로 중단되었습니다. (${processedCount}건 저장됨)`);
+          }
+          return "BLOCKED_429";
+        }
+
+        if (!isAuto) {
+          clearTriggersByHandler("step3_fetchParticipants");
+          safeAlert(`❌ 3단계 API 오류로 중단됨 (${processedCount}건 저장됨):\n${msg}`);
+        }
+        return "ERROR";
+      }
+    }
+
+    for (const idx of chunk) {
+      const row = rawValues[idx];
+      const bidNo = String(row[0] || "").trim();
+      const bidOrd = String(row[1] || "00").trim().padStart(2, "0");
+      const bidKey = `${bidNo}-${bidOrd}`;
+      const normKey = makeNormBidKey(bidNo, bidOrd);
+      const winnerName = String(row[6] || "").trim();
+      const matchedKw = extractMatchedKeywords(row[3], "", row[10]) || "정보없음";
+
+      const allItems = bidNoCache.get(bidNo) || [];
+      const matchingOrdItems = allItems.filter(it => {
+        if (!it || it.bidNtceOrd === undefined || it.bidNtceOrd === null || String(it.bidNtceOrd).trim() === "") {
+          return true;
+        }
+        const itemOrdNorm = String(it.bidNtceOrd).trim().padStart(2, "0");
+        const targetOrdNorm = bidOrd.padStart(3, "0");
+        return itemOrdNorm === bidOrd || itemOrdNorm === targetOrdNorm || Number(it.bidNtceOrd) === Number(bidOrd);
+      });
+      const items = matchingOrdItems.length > 0 ? matchingOrdItems : allItems;
+
+      const corpNames = [];
+      const bizNos = [];
+      let winnerBizNo = "";
+
+      items.forEach(item => {
+        const name = String(item.prcbdrNm || "").trim();
+        const biz = formatBizRegNo(item.prcbdrBizno);
+        const rank = String(item.opengRank || "").trim();
+
+        if (name && !corpNames.includes(name)) corpNames.push(name);
+        if (isValidBizNo(biz) && !bizNos.includes(biz)) bizNos.push(biz);
+
+        if (isValidBizNo(biz) && (rank === "1" || name === winnerName)) {
+          winnerBizNo = biz;
+        }
+      });
+
+      const rowValues = [
+        bidKey,
+        row[2] || "",
+        row[3] || "",
+        row[4] || "",
+        row[7] || "",
+        Number(row[5] || 0),
+        winnerName,
+        winnerBizNo || "정보없음",
+        corpNames.length > 0 ? corpNames.join(", ") : "정보없음",
+        bizNos.length > 0 ? bizNos.join(", ") : "정보없음",
+        String(row[8] || "대상(TRUE)"),
+        nowStr,
+        matchedKw
+      ];
+
+      if (existingRowIdxMap.has(normKey)) {
+        resGrid[existingRowIdxMap.get(normKey)] = rowValues;
+       } else {
+        existingRowIdxMap.set(normKey, resGrid.length);
+        resGrid.push(rowValues);
+      }
+
+      dirtyResult = true;
+      rawValues[idx][9] = "Y";
+      processedCount++;
+    }
+
+    if (processedCount % 120 === 0) {
+      flushStep3();
+    }
+  }
+
+  flushStep3();
+  Logger.log(`✅ 3단계 처리 완료: 이번 회차 ${processedCount}건 고속 Upsert 반영`);
+  if (!isAuto && !hasTimeout) {
+    safeAlert(`✅ 3단계 완료! ${processedCount}건이 [2_최종결과]에 중복 없이 반영되었습니다.`);
+  }
+  return "DONE";
+}
+
+/* ============================================================================
+ * [4단계 고속화: 3_업체정보DB(A~N열) 병렬 Upsert + N열 주요참여키워드 집계]
+ * ============================================================================ */
+
+function step4_fetchCorpProfiles(autoContext) {
+  const isAuto = !!(autoContext && autoContext.isAuto);
+  const startTime = isAuto ? autoContext.startTime : Date.now();
+  const timeLimit = (autoContext && autoContext.timeLimitMs) || CONFIG.TIME_LIMIT_MS;
+  if (!isAuto) clearTriggersByHandler("step4_fetchCorpProfiles");
+
+  const props = PropertiesService.getScriptProperties();
+  if (!isAuto) props.deleteProperty("STEP4_UNREGISTERED");
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const resultSheet = ss.getSheetByName("2_최종결과");
+  if (!resultSheet || resultSheet.getLastRow() < 2) return "DONE";
+
+  const corpSheet = ensureCorpSheet(ss, false);
+
+  const corpLastRow = corpSheet.getLastRow();
+  const corpGrid = [];
+  const existingRowIdxMap = new Map();
+
+  if (corpLastRow >= 2) {
+    const numCols = Math.max(corpSheet.getLastColumn(), 14);
+    const rawCorpRows = corpSheet.getRange(2, 1, corpLastRow - 1, numCols).getValues();
+    for (let r = 0; r < rawCorpRows.length; r++) {
+      const normalized = [];
+      for (let c = 0; c < 14; c++) {
+        normalized.push(c < rawCorpRows[r].length ? rawCorpRows[r][c] : "");
+      }
+      corpGrid.push(normalized);
+
+      const bizKey = formatBizRegNo(normalized[0]);
+      if (isValidBizNo(bizKey) && !existingRowIdxMap.has(bizKey)) {
+        existingRowIdxMap.set(bizKey, r);
+      }
+    }
+  }
+
+  const resLastRow = resultSheet.getLastRow();
+  const resLastCol = Math.max(resultSheet.getLastColumn(), 8);
+  const resValues = resultSheet.getRange(2, 1, resLastRow - 1, Math.max(resLastCol, 13)).getValues();
+  const isV53OrLater = resLastCol >= 10 && String(resultSheet.getRange("A1").getValue()).includes("입찰키");
+
+  const statsMap = new Map();
+  const ensureStat = (bizNo, name) => {
+    if (!statsMap.has(bizNo)) {
+      statsMap.set(bizNo, {
+        bizNo,
+        winCount: 0,
+        bidCount: 0,
+        fallbackName: "",
+        kwCounts: new Map()
+      });
+    }
+    const st = statsMap.get(bizNo);
+    if (!st.fallbackName && name && name !== "정보없음") {
+      st.fallbackName = name;
+    }
+    return st;
+  };
+
+  const addKwToStat = (st, kwStr) => {
+    if (!kwStr || kwStr === "정보없음") return;
+    const kws = String(kwStr).split(",").map(s => s.replace(/\(\d+\)$/, "").trim()).filter(Boolean);
+    for (const k of kws) {
+      st.kwCounts.set(k, (st.kwCounts.get(k) || 0) + 1);
+    }
+  };
+
+  for (let i = 0; i < resValues.length; i++) {
+    const row = resValues[i];
+    const winName = isV53OrLater ? String(row[6] || "").trim() : String(row[5] || "").trim();
+    const winBiz = isV53OrLater ? formatBizRegNo(row[7]) : formatBizRegNo(row[6]);
+    const pNamesRaw = isV53OrLater ? String(row[8] || "") : String(row[4] || "");
+    const pBizsRaw = isV53OrLater ? String(row[9] || "") : String(row[7] || "");
+    const kwStr = isV53OrLater ? String(row[12] || "") : "";
+
+    const pNames = (!pNamesRaw || pNamesRaw === "정보없음") ? [] : pNamesRaw.split(",").map(s => s.trim());
+    const pBizs = (!pBizsRaw || pBizsRaw === "정보없음") ? [] : pBizsRaw.split(",").map(s => formatBizRegNo(s));
+
+    if (isValidBizNo(winBiz)) {
+      const st = ensureStat(winBiz, winName);
+      st.winCount += 1;
+      st.bidCount += 1;
+      addKwToStat(st, kwStr);
+    }
+
+    const canPairNames = pNames.length === pBizs.length;
+    for (let k = 0; k < pBizs.length; k++) {
+      const b = pBizs[k];
+      if (!isValidBizNo(b)) continue;
+      const pairedName = canPairNames ? (pNames[k] || "") : "";
+      const st = ensureStat(b, pairedName);
+      st.bidCount += 1;
+      addKwToStat(st, kwStr);
+    }
+  }
+
+  const pendingTargets = [];
+  for (const [bizNo, stat] of statsMap.entries()) {
+    const existingIdx = existingRowIdxMap.get(bizNo);
+    if (existingIdx === undefined) {
+      pendingTargets.push({ ...stat, gridIdx: null, crmGrade: "", existingKwSummary: "" });
+    } else {
+      const curRow = corpGrid[existingIdx];
+      const status = String(curRow[10] || "").trim();
+      if (status !== "완료") {
+        pendingTargets.push({
+          ...stat,
+          gridIdx: existingIdx,
+          crmGrade: String(curRow[11] || "").trim(),
+          existingKwSummary: String(curRow[13] || "").trim()
+        });
+      }
+    }
+  }
+
+  if (pendingTargets.length === 0) {
+    Logger.log("✅ 4단계 처리할 대상 업체가 없습니다.");
+    if (!isAuto) safeAlert("✅ 4단계 완료: 새로 조회할 대상 업체가 없습니다.");
+    return "DONE";
+  }
+
+  let dirtyCorp = false;
+  let fetchedCount = 0;
+  let hasTimeout = false;
+
+  const flushCorpGrid = () => {
+    if (dirtyCorp && corpGrid.length > 0) {
+      corpSheet.getRange(2, 1, corpGrid.length, 14).setValues(corpGrid);
+      dirtyCorp = false;
+    }
+  };
+
+  const batchSize = CONFIG.STEP4_BATCH || 8;
+  const basicUrl = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getPrcrmntCorpBasicInfo02";
+  const indUrl = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getPrcrmntCorpIndstrytyInfo02";
+  const g2bKey = getFormattedG2bKey();
+  const nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Seoul", "yyyy-MM-dd HH:mm");
+
+  for (let b = 0; b < pendingTargets.length; b += batchSize) {
+    if (Date.now() - startTime > timeLimit) {
+      flushCorpGrid();
+      hasTimeout = true;
+      Logger.log(`[4단계 일시정지] 이번 회차 ${fetchedCount}개 업체 고속 Upsert 저장 완료.`);
+      if (!isAuto) {
+        scheduleNextRun("step4_fetchCorpProfiles", 1);
+        safeAlert(`⏳ 4단계 진행 중 (이번 회차 ${fetchedCount}개 업체 저장)\n1분 뒤 자동 재개됩니다.`);
+      }
+      return "TIMEOUT";
+    }
+
+    const chunk = pendingTargets.slice(b, b + batchSize);
+    const flatReqs = [];
+    for (const target of chunk) {
+      const cleanDigits = target.bizNo.replace(/[^0-9]/g, "");
+      const common = `serviceKey=${g2bKey}&pageNo=1&inqryDiv=3&bizno=${cleanDigits}&type=json`;
+      flatReqs.push({ url: `${basicUrl}?${common}&numOfRows=10`, muteHttpExceptions: true });
+      flatReqs.push({ url: `${indUrl}?${common}&numOfRows=50`, muteHttpExceptions: true });
+    }
+
+    try {
+      const responses = UrlFetchApp.fetchAll(flatReqs);
+
+      for (let i = 0; i < chunk.length; i++) {
+        const target = chunk[i];
+        const basicRes = responses[i * 2];
+        const indRes = responses[i * 2 + 1];
+
+        const basicBody = parseG2bHttpResponse(basicRes);
+        const basicItems = extractG2bItems(basicBody);
+        const bItem = basicItems[0] || {};
+
+        const apiCorpName = String(bItem.corpNm || target.fallbackName || "").trim() || "정보없음";
+        const apiCeoName = String(bItem.ceoNm || bItem.rprsntvNm || "").trim() || "정보없음";
+        const tel = String(bItem.telNo || bItem.rprsntTelNo || "").trim() || "정보없음";
+        const fax = String(bItem.faxNo || bItem.rprsntFaxNo || "").trim() || "정보없음";
+        const addrBase = String(bItem.adrs || bItem.bassAdrs || "").trim();
+        const addrDetail = String(bItem.dtlAdrs || "").trim();
+        const fullAddr = [addrBase, addrDetail].filter(Boolean).join(" ") || "정보없음";
+        const homepage = String(bItem.hmpgeAdrs || bItem.hmpgAdrs || bItem.webSiteAdrs || "").trim() || "정보없음";
+
+        let industryStr = "정보없음";
+        try {
+          const indBody = parseG2bHttpResponse(indRes);
+          const indItems = extractG2bItems(indBody);
+          const indNames = [];
+          for (const it of indItems) {
+            const nm = String(it.indstrytyNm || it.rprsntIndstrytyNm || "").trim();
+            if (nm && !indNames.includes(nm)) indNames.push(nm);
+          }
+          if (indNames.length > 0) industryStr = indNames.join(", ");
+        } catch (indErr) {
+          Logger.log(`[4단계 업종조회 생략] ${target.bizNo}: ${indErr.message}`);
+        }
+
+        const roleLabel = target.winCount > 0
+          ? (target.bidCount > target.winCount ? "복합" : "낙찰경험")
+          : "참여이력";
+        const summaryLabel = `낙찰 ${target.winCount}건 / 참여 ${target.bidCount}건`;
+        const statusLabel = basicItems.length > 0 ? "완료" : "미등록업체";
+        const kwSummary = formatKeywordCountsSummary(target.kwCounts);
+        const finalKw = kwSummary !== "정보없음" ? kwSummary : (target.existingKwSummary || "정보없음");
+
+        const rowValues = [
+          target.bizNo,
+          apiCorpName,
+          apiCeoName,
+          tel,
+          fax,
+          fullAddr,
+          homepage,
+          industryStr,
+          roleLabel,
+          summaryLabel,
+          statusLabel,
+          target.crmGrade || "",
+          nowStr,
+          finalKw
+        ];
+
+        if (target.gridIdx !== null && target.gridIdx !== undefined) {
+          corpGrid[target.gridIdx] = rowValues;
+        } else {
+          existingRowIdxMap.set(target.bizNo, corpGrid.length);
+          corpGrid.push(rowValues);
+        }
+
+        dirtyCorp = true;
+        fetchedCount++;
+      }
+
+      if (fetchedCount % 80 === 0) {
+        flushCorpGrid();
+      }
+      Utilities.sleep(CONFIG.STEP4_SLEEP_MS || 200);
+
+    } catch (e) {
+      flushCorpGrid();
+      const msg = String(e.message || "");
+      const is429 = msg.includes("429") || msg.includes("LIMITED_NUMBER");
+      const isUnregistered = msg.includes("SERVICE_KEY_IS_NOT_REGISTERED") || msg.includes("HTTP 404") || msg.includes("HTTP 401");
+
+      Logger.log(`❌ 4단계 병렬 배치 중단: ${msg}`);
+      if (!isAuto) {
+        clearTriggersByHandler("step4_fetchCorpProfiles");
+        safeAlert(`❌ 4단계 사용자정보 API 오류로 중단됨 (${fetchedCount}개사 저장됨):\n${msg}`);
+      }
+      if (isUnregistered) return "UNREGISTERED";
+      return is429 ? "BLOCKED_429" : "ERROR";
+    }
+  }
+
+  flushCorpGrid();
+  Logger.log(`✅ 4단계 3_업체정보DB 고속 구축 완료 (처리 ${fetchedCount}개사)`);
+  if (!isAuto && !hasTimeout) {
+    safeAlert(`✅ 4단계 완료! ${fetchedCount}개 업체 정보가 [3_업체정보DB] 시트에 반영되었습니다.`);
+  }
+  return "DONE";
+}
+
+/* ============================================================================
+ * [무인 순환 오케스트레이터: 1 → 2 → 3 → 4 (초기 적재용)]
+ * ============================================================================ */
+
+function runFullPipelineAuto() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) {
+    Logger.log("⏳ 이미 다른 무인 자동 실행 인스턴스가 동작 중이므로 이번 호출을 건너뜁니다.");
+    return;
+  }
+
+  try {
+    const masterStartTime = Date.now();
+    const ctx = { isAuto: true, startTime: masterStartTime, timeLimitMs: CONFIG.TIME_LIMIT_MS };
+
+    clearTriggersByHandler("runFullPipelineAuto");
+    clearTriggersByHandler("step1_fetchOpeningResults");
+    clearTriggersByHandler("step2_filterWithGemini");
+    clearTriggersByHandler("step3_fetchParticipants");
+    clearTriggersByHandler("step4_fetchCorpProfiles");
+
+    const props = PropertiesService.getScriptProperties();
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const rawSheet = ss.getSheetByName("1_개찰원본");
+
+    const getCooldown = (key) => Number(props.getProperty(key) || "0");
+    const setCooldown = (key, ts) => props.setProperty(key, String(ts));
+
+    const currentHash = computeStep1ConfigHash();
+    if (props.getProperty("STEP1_CONFIG_HASH") && props.getProperty("STEP1_CONFIG_HASH") !== currentHash) {
+      props.setProperty("STEP1_CHECKPOINT", "0");
+      props.deleteProperty("STEP1_DONE");
+      props.deleteProperty("STEP1_COOLDOWN_UNTIL");
+      props.setProperty("STEP1_CONFIG_HASH", currentHash);
+    }
+
+    if (props.getProperty("STEP1_DONE") !== "true" && Date.now() >= getCooldown("STEP1_COOLDOWN_UNTIL")) {
+      const r1 = step1_fetchOpeningResults(ctx);
+      if (r1 === "TIMEOUT") {
+        scheduleNextRun("runFullPipelineAuto", 1);
+        return;
+      }
+      if (r1 === "BLOCKED_429") {
+        setCooldown("STEP1_COOLDOWN_UNTIL", getNextMidnightMs());
+        Logger.log("↪️ 1단계 429 한도 초과 -> 2단계로 자동 우회합니다.");
+      } else if (r1 === "ERROR") {
+        setCooldown("STEP1_COOLDOWN_UNTIL", Date.now() + 5 * 60 * 1000);
+        Logger.log("↪️ 1단계 일시 오류 -> 5분 쿨다운 후 2단계로 우회합니다.");
+      }
+    }
+
+    if (checkColumnValueExists(rawSheet, 9, "대기") && Date.now() >= getCooldown("STEP2_COOLDOWN_UNTIL")) {
+      const r2 = step2_filterWithGemini(ctx);
+      if (r2 === "TIMEOUT") {
+        scheduleNextRun("runFullPipelineAuto", 1);
+        return;
+      }
+      if (r2 === "AUTH_ERROR") {
+        Logger.log("❌ 2단계 Gemini 인증(401) 오류 -> 키 교체 전까지 2단계 자동 재시도를 보류합니다.");
+        setCooldown("STEP2_COOLDOWN_UNTIL", getNextMidnightMs());
+      } else if (r2 === "BLOCKED_429") {
+        setCooldown("STEP2_COOLDOWN_UNTIL", Date.now() + 3 * 60 * 1000);
+        Logger.log("↪️ 2단계 Gemini 429 -> 3분 쿨다운 후 3단계로 우회합니다.");
+      } else if (r2 === "ERROR") {
+        setCooldown("STEP2_COOLDOWN_UNTIL", Date.now() + 5 * 60 * 1000);
+        Logger.log("↪️ 2단계 일시 오류 -> 5분 쿨다운 후 3단계로 우회합니다.");
+      }
+    }
+
+    if (checkStep3PendingExists(rawSheet) && Date.now() >= getCooldown("STEP3_COOLDOWN_UNTIL")) {
+      const r3 = step3_fetchParticipants(ctx);
+      if (r3 === "TIMEOUT") {
+        scheduleNextRun("runFullPipelineAuto", 1);
+        return;
+      }
+      if (r3 === "BLOCKED_429") {
+        setCooldown("STEP3_COOLDOWN_UNTIL", getNextMidnightMs());
+        Logger.log("↪️ 3단계 429 한도 초과 -> 4단계로 자동 우회합니다.");
+      } else if (r3 === "ERROR") {
+        setCooldown("STEP3_COOLDOWN_UNTIL", Date.now() + 5 * 60 * 1000);
+      }
+    }
+
+    if (
+      props.getProperty("STEP4_UNREGISTERED") !== "true" &&
+      checkStep4PendingExists(ss) &&
+      Date.now() >= getCooldown("STEP4_COOLDOWN_UNTIL")
+    ) {
+      const r4 = step4_fetchCorpProfiles(ctx);
+      if (r4 === "TIMEOUT") {
+        scheduleNextRun("runFullPipelineAuto", 1);
+        return;
+      }
+      if (r4 === "BLOCKED_429") {
+        setCooldown("STEP4_COOLDOWN_UNTIL", getNextMidnightMs());
+        Logger.log("↪️ 4단계 429 한도 초과 -> 자정까지 쿨다운 설정.");
+      } else if (r4 === "UNREGISTERED") {
+        props.setProperty("STEP4_UNREGISTERED", "true");
+        Logger.log("⚠️ 4단계 사용자정보 서비스 미신청 상태 -> 이번 실행에서는 4단계를 건너뜁니다.");
+      } else if (r4 === "ERROR") {
+        setCooldown("STEP4_COOLDOWN_UNTIL", Date.now() + 5 * 60 * 1000);
+      }
+    }
+
+    const need1 = props.getProperty("STEP1_DONE") !== "true";
+    const need2 = checkColumnValueExists(rawSheet, 9, "대기");
+    const need3 = checkStep3PendingExists(rawSheet);
+    const need4 = props.getProperty("STEP4_UNREGISTERED") !== "true" && checkStep4PendingExists(ss);
+
+    if (!need1 && !need2 && !need3 && !need4) {
+      sendCompletionEmailAlarm();
+      return;
+    }
+
+    const now = Date.now();
+    const wakeTimes = [];
+    if (need1) wakeTimes.push(Math.max(now + 60 * 1000, getCooldown("STEP1_COOLDOWN_UNTIL")));
+    if (need2) wakeTimes.push(Math.max(now + 60 * 1000, getCooldown("STEP2_COOLDOWN_UNTIL")));
+    if (need3) wakeTimes.push(Math.max(now + 60 * 1000, getCooldown("STEP3_COOLDOWN_UNTIL")));
+    if (need4) wakeTimes.push(Math.max(now + 60 * 1000, getCooldown("STEP4_COOLDOWN_UNTIL")));
+
+    const nextRunMs = Math.min(...wakeTimes);
+    scheduleRunAt("runFullPipelineAuto", nextRunMs);
+
+  } catch (e) {
+    Logger.log(`[무인 자동실행 예외] ${e.message}`);
+    scheduleNextRun("runFullPipelineAuto", 5);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ============================================================================
+ * [운영 전환 파이프라인: 최근 N일 증분 수집 + AI + Upsert + 키워드집계 + 미러링]
+ * ============================================================================ */
+
+function ops_getRollingDateRange(lookbackDays) {
+  const tz = Session.getScriptTimeZone() || "Asia/Seoul";
+  const now = new Date();
+  const endDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startDate = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() - Math.max(0, lookbackDays - 1));
+  return {
+    startStr: Utilities.formatDate(startDate, tz, "yyyyMMdd"),
+    endStr: Utilities.formatDate(endDate, tz, "yyyyMMdd")
+  };
+}
+
+function ops_step1_fetchRecent(autoContext) {
+  const isAuto = !!(autoContext && autoContext.isAuto);
+  const startTime = isAuto ? autoContext.startTime : Date.now();
+  const timeLimit = (autoContext && autoContext.timeLimitMs) || OPS_CONFIG.TIME_LIMIT_MS;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ensureRawSheet(ss, false);
+  const props = PropertiesService.getScriptProperties();
+
+  const { startStr, endStr } = ops_getRollingDateRange(OPS_CONFIG.LOOKBACK_DAYS);
+  const runTag = `${startStr}_${endStr}`;
+  const stateKey = `OPS_STEP1_IDX_${runTag}`;
+
+  const lastRunTag = props.getProperty("OPS_LAST_RUN_TAG");
+  if (lastRunTag && lastRunTag !== runTag) {
+    props.deleteProperty(`OPS_STEP1_IDX_${lastRunTag}`);
+  }
+  props.setProperty("OPS_LAST_RUN_TAG", runTag);
+
+  const existingRowMap = new Map();
+  const existingGrid = [];
+  const lastRow = rawSheet.getLastRow();
+
+  if (lastRow >= 2) {
+    const numCols = Math.max(rawSheet.getLastColumn(), 11);
+    const loaded = rawSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    for (let r = 0; r < loaded.length; r++) {
+      const normalized = [];
+      for (let c = 0; c < 11; c++) {
+        normalized.push(c < loaded[r].length ? loaded[r][c] : "");
+      }
+      existingGrid.push(normalized);
+      const k = makeNormBidKey(normalized[0], normalized[1]);
+      if (k && !existingRowMap.has(k)) {
+        existingRowMap.set(k, { gridIdx: r, kw: String(normalized[10] || "") });
+      }
+    }
+  }
+
+  const endpoints = [
+    { type: "공사", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoCnstwkPPSSrch" },
+    { type: "물품", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoThngPPSSrch" }
+  ];
+
+  const dateRanges = splitDateRangeByDays(startStr, endStr, CONFIG.MAX_DAYS_PER_CALL || 7);
+  const taskQueue = [];
+  for (const ep of endpoints) {
+    for (const kw of CONFIG.KEYWORDS) {
+      for (const range of dateRanges) {
+        taskQueue.push({ type: ep.type, url: ep.url, keyword: kw, start: range.start, end: range.end });
+      }
+    }
+  }
+
+  const savedIdx = Number(props.getProperty(stateKey) || "0");
+  if (savedIdx >= taskQueue.length) {
+    if (!isAuto) safeAlert(`✅ 운영 1단계(${startStr}~${endStr}) 수집이 이미 완료되었습니다.`);
+    return "DONE";
+  }
+
+  let appendBuffer = [];
+  let dirtyExistingKw = false;
+  let totalAdded = 0;
+
+  const flushBuffer = () => {
+    if (dirtyExistingKw && existingGrid.length > 0) {
+      rawSheet.getRange(2, 11, existingGrid.length, 1).setValues(existingGrid.map(r => [r[10]]));
+      dirtyExistingKw = false;
+    }
+    if (appendBuffer.length > 0) {
+      const startAppendRow = rawSheet.getLastRow() + 1;
+      rawSheet.getRange(startAppendRow, 1, appendBuffer.length, 11).setValues(appendBuffer);
+      for (let a = 0; a < appendBuffer.length; a++) {
+        const row = appendBuffer[a];
+        const k = makeNormBidKey(row[0], row[1]);
+        existingRowMap.set(k, { gridIdx: existingGrid.length, kw: String(row[10] || "") });
+        existingGrid.push(row);
+      }
+      totalAdded += appendBuffer.length;
+      appendBuffer = [];
+    }
+  };
+
+  const processItems = (task, items) => {
+    for (const item of items) {
+      const bidNo = String(item.bidNtceNo || "").trim();
+      const bidOrd = String(item.bidNtceOrd || "00").trim().padStart(2, "0");
+      if (!bidNo) continue;
+
+      const uniqueKey = makeNormBidKey(bidNo, bidOrd);
+      const title = String(item.bidNtceNm || "").trim();
+      if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) continue;
+
+      if (existingRowMap.has(uniqueKey)) {
+        const info = existingRowMap.get(uniqueKey);
+        const mergedKw = extractMatchedKeywords(title, task.keyword, info.kw);
+        if (mergedKw && mergedKw !== info.kw) {
+          info.kw = mergedKw;
+          if (info.gridIdx !== null && info.gridIdx !== undefined && existingGrid[info.gridIdx]) {
+            existingGrid[info.gridIdx][10] = mergedKw;
+            dirtyExistingKw = true;
+          }
+        }
+        continue;
+      }
+
+      let winner = "유찰/미확정";
+      let amount = 0;
+      if (item.opengCorpInfo) {
+        const parts = String(item.opengCorpInfo).split("^");
+        if (parts[0] && parts[0].trim()) winner = parts[0].trim();
+        if (parts[3] && !isNaN(Number(parts[3]))) amount = Number(parts[3]);
+      }
+
+      const matchedKw = extractMatchedKeywords(title, task.keyword, "");
+      existingRowMap.set(uniqueKey, { gridIdx: null, kw: matchedKw });
+      appendBuffer.push([
+        bidNo, bidOrd, task.type, title,
+        item.dminsttNm || item.ntceInsttNm || "",
+        amount, winner, item.opengDt || "", "대기", "N", matchedKw
+      ]);
+    }
+  };
+
+  const batchSize = CONFIG.STEP1_BATCH || 8;
+  const g2bKey = getFormattedG2bKey();
+
+  for (let i = savedIdx; i < taskQueue.length; i += batchSize) {
+    if (Date.now() - startTime > timeLimit) {
+      flushBuffer();
+      props.setProperty(stateKey, String(i));
+      if (!isAuto) {
+        scheduleNextRun("ops_runDailyPipeline", 1);
+        safeAlert(`⏳ 운영 1단계 진행 중 (${i}/${taskQueue.length} 구간, ${totalAdded}건 추가)\n1분 뒤 이어서 실행됩니다.`);
+      }
+      return "TIMEOUT";
+    }
+
+    const chunkTasks = taskQueue.slice(i, i + batchSize);
+    const reqs = chunkTasks.map(task => {
+      const qs = [
+        `serviceKey=${g2bKey}`,
+        `pageNo=1`,
+        `numOfRows=100`,
+        `type=json`,
+        `inqryDiv=1`,
+        `inqryBgnDt=${task.start}0000`,
+        `inqryEndDt=${task.end}2359`,
+        `bidNtceNm=${encodeURIComponent(task.keyword)}`
+      ].join("&");
+      return { url: `${task.url}?${qs}`, muteHttpExceptions: true };
+    });
+
+    try {
+      const responses = UrlFetchApp.fetchAll(reqs);
+      for (let t = 0; t < chunkTasks.length; t++) {
+        const task = chunkTasks[t];
+        const body = parseG2bHttpResponse(responses[t]);
+        const items = extractG2bItems(body);
+        if (items.length === 0) continue;
+        processItems(task, items);
+
+        const totalCount = Number(body.totalCount || 0);
+        let pageNo = 2;
+        while ((pageNo - 1) * 100 < totalCount) {
+          const extraQs = [
+            `serviceKey=${g2bKey}`,
+            `pageNo=${pageNo}`,
+            `numOfRows=100`,
+            `type=json`,
+            `inqryDiv=1`,
+            `inqryBgnDt=${task.start}0000`,
+            `inqryEndDt=${task.end}2359`,
+            `bidNtceNm=${encodeURIComponent(task.keyword)}`
+          ].join("&");
+          const extraBody = fetchG2bJson(`${task.url}?${extraQs}`);
+          const extraItems = extractG2bItems(extraBody);
+          if (extraItems.length === 0) break;
+          processItems(task, extraItems);
+          pageNo++;
+          Utilities.sleep(80);
+        }
+      }
+
+      if (appendBuffer.length >= 200 || dirtyExistingKw) flushBuffer();
+      Utilities.sleep(CONFIG.STEP1_SLEEP_MS || 220);
+    } catch (e) {
+      flushBuffer();
+      props.setProperty(stateKey, String(i));
+      const msg = String(e.message || "");
+      Logger.log(`❌ 운영 1단계 오류: ${msg}`);
+      if (!isAuto) safeAlert(`❌ 운영 1단계 오류:\n${msg}`);
+      return msg.includes("429") || msg.includes("LIMITED_NUMBER") ? "BLOCKED_429" : "ERROR";
+    }
+  }
+
+  flushBuffer();
+  props.setProperty(stateKey, String(taskQueue.length));
+  Logger.log(`✅ 운영 1단계(${startStr}~${endStr}) 완료: ${totalAdded}건 신규 추가`);
+  if (!isAuto) safeAlert(`✅ 운영 1단계(${startStr}~${endStr}) 완료: ${totalAdded}건 신규 추가`);
+  return "DONE";
+}
+
+function ops_runDailyPipeline() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) {
+    Logger.log("⏳ 이미 다른 운영 파이프라인이 실행 중이므로 이번 호출을 건너뜁니다.");
+    return;
+  }
+
+  try {
+    // 일회성 이어하기 트리거만 정리 (매일 반복 트리거는 유지)
+    clearOneTimeTriggersByHandler("ops_runDailyPipeline");
+
+    const ctx = { isAuto: true, startTime: Date.now(), timeLimitMs: OPS_CONFIG.TIME_LIMIT_MS };
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const rawSheet = ensureRawSheet(ss, false);
+
+    const r1 = ops_step1_fetchRecent(ctx);
+    if (r1 === "TIMEOUT") {
+      scheduleNextRun("ops_runDailyPipeline", 1);
+      return;
+    }
+
+    if (checkColumnValueExists(rawSheet, 9, "대기")) {
+      const r2 = step2_filterWithGemini(ctx);
+      if (r2 === "TIMEOUT") {
+        scheduleNextRun("ops_runDailyPipeline", 1);
+        return;
+      }
+    }
+
+    if (checkStep3PendingExists(rawSheet)) {
+      const r3 = step3_fetchParticipants(ctx);
+      if (r3 === "TIMEOUT") {
+        scheduleNextRun("ops_runDailyPipeline", 1);
+        return;
+      }
+    }
+
+    if (checkStep4PendingExists(ss)) {
+      const r4 = step4_fetchCorpProfiles(ctx);
+      if (r4 === "TIMEOUT") {
+        scheduleNextRun("ops_runDailyPipeline", 1);
+        return;
+      }
+    }
+    
+    // 진행중 입찰공고(공사/물품 구분 + 예비가격 상세) 및 사전규격 수집 + 신규건 메일 알림
+    const upcomingSummary = ops_collectUpcomingBidsAndSpecs(ctx);
+    
+    // 신규 반영분 키워드 집계 최신화 및 공유용 시트 미러링 동기화
+    backfillKeywordsOnCorpSheet(true);
+    backfillCorpBidTypes(true);
+    calculateCorpPriorities(true);
+    syncMirrorSpreadsheet(true);
+
+    if (upcomingSummary && (upcomingSummary.newBids.length > 0 || upcomingSummary.newSpecs.length > 0)) {
+      sendDailyNewUpcomingEmail(upcomingSummary);
+    }  
+    Logger.log("✅ 운영 파이프라인 1회 사이클 완료");
+  } catch (e) {
+    Logger.log(`❌ 운영 파이프라인 예외: ${e.message}`);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function ops_refreshCorpKeywordsOnly() {
+  backfillKeywordsOnResultSheet(true);
+  backfillKeywordsOnCorpSheet(false);
+}
+
+function ops_syncMirrorManual() {
+  syncMirrorSpreadsheet(false);
+}
+
+function ops_installDailyTrigger() {
+  clearTriggersByHandler("ops_runDailyPipeline");
+  ScriptApp.newTrigger("ops_runDailyPipeline")
+    .timeBased()
+    .atHour(OPS_CONFIG.DAILY_HOUR)
+    .nearMinute(OPS_CONFIG.DAILY_MINUTE)
+    .everyDays(1)
+    .create();
+  safeAlert(`⏰ 매일 ${String(OPS_CONFIG.DAILY_HOUR).padStart(2, "0")}:${String(OPS_CONFIG.DAILY_MINUTE).padStart(2, "0")} 자동 실행 트리거가 등록되었습니다.`);
+}
+
+function ops_removeDailyTrigger() {
+  clearTriggersByHandler("ops_runDailyPipeline");
+  safeAlert("⏹ 매일 자동 실행 트리거를 해제했습니다.");
+}
+
+/* ============================================================================
+ * [공유용 동적 미러링 동기화 (스크립트 없는 공유 사본 최신화)]
+ * ============================================================================ */
+
+function syncMirrorSpreadsheet(silent = true) {
+  const targetId = String(MIRROR_CONFIG.TARGET_SPREADSHEET_ID || "").trim();
+  if (!targetId || targetId.startsWith("여기에_")) {
+    Logger.log("⚠️ 미러링 대상 스프레드시트 ID가 설정되지 않아 동기화를 건너뜁니다.");
+    if (!silent) safeAlert("⚠️ MIRROR_CONFIG.TARGET_SPREADSHEET_ID에 공유용 시트 ID를 먼저 입력해주세요.");
+    return;
+  }
+
+  const srcSs = SpreadsheetApp.getActiveSpreadsheet();
+  const dstSs = SpreadsheetApp.openById(targetId);
+
+  for (const sheetName of MIRROR_CONFIG.SYNC_SHEETS) {
+    const srcSheet = srcSs.getSheetByName(sheetName);
+    if (!srcSheet || srcSheet.getLastRow() < 1) continue;
+
+    let dstSheet = dstSs.getSheetByName(sheetName);
+    if (!dstSheet) {
+      dstSheet = dstSs.insertSheet(sheetName);
+    }
+
+    const srcLastRow = srcSheet.getLastRow();
+    const srcLastCol = srcSheet.getLastColumn();
+    const srcData = srcSheet.getRange(1, 1, srcLastRow, srcLastCol).getValues();
+
+    // 3_업체정보DB의 경우 미러 시트에 기존 입력된 L열(12번째 열: CRM 리드등급)을 사업자번호 기준으로 보존
+    if (sheetName === "3_업체정보DB" && dstSheet.getLastRow() >= 2 && srcData.length >= 2) {
+      const dstLastRow = dstSheet.getLastRow();
+      const dstLastCol = Math.max(dstSheet.getLastColumn(), 12);
+      const dstRows = dstSheet.getRange(2, 1, dstLastRow - 1, dstLastCol).getValues();
+      const crmByBiz = new Map();
+
+      for (const r of dstRows) {
+        const biz = formatBizRegNo(r[0]);
+        const grade = String(r[11] || "").trim();
+        if (isValidBizNo(biz) && grade) {
+          crmByBiz.set(biz, grade);
+        }
+      }
+
+      for (let i = 1; i < srcData.length; i++) {
+        const biz = formatBizRegNo(srcData[i][0]);
+        if (crmByBiz.has(biz)) {
+          srcData[i][11] = crmByBiz.get(biz);
+        }
+      }
+    }
+
+    dstSheet.clearContents();
+    dstSheet.getRange(1, 1, srcData.length, srcData[0].length).setValues(srcData);
+    dstSheet.getRange(1, 1, 1, srcData[0].length).setFontWeight("bold");
+  }
+
+  Logger.log(`✅ 공유용 시트(${targetId}) 미러링 동기화 완료`);
+  if (!silent) {
+    safeAlert("✅ 공유용 스프레드시트에 최신 데이터가 동기화되었습니다.");
+  }
+}
+
+/* ============================================================================
+ * [공통 유틸리티 함수]
+ * ============================================================================ */
+
+function computeStep1ConfigHash() {
+  const payload = JSON.stringify({
+    kw: CONFIG.KEYWORDS,
+    ex: CONFIG.EXCLUDE_KEYWORDS,
+    s: CONFIG.START_DATE,
+    e: CONFIG.END_DATE,
+    d: CONFIG.MAX_DAYS_PER_CALL
+  });
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, payload);
+  return bytes.map(b => ((b + 256) % 256).toString(16).padStart(2, "0")).join("");
+}
+
+function getNextMidnightMs() {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 5, 0).getTime();
+}
+
+function scheduleRunAt(handlerName, timestampMs) {
+  clearTriggersByHandler(handlerName);
+  const targetDate = new Date(Math.max(timestampMs, Date.now() + 60 * 1000));
+  ScriptApp.newTrigger(handlerName)
+    .timeBased()
+    .at(targetDate)
+    .create();
+  Logger.log(`⏰ 다음 무인 자동 실행 예약: ${targetDate.toLocaleString("ko-KR")}`);
+}
+
+function checkColumnValueExists(sheet, colIndex, targetValue) {
+  if (!sheet) return false;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return false;
+  const vals = sheet.getRange(2, colIndex, lastRow - 1, 1).getValues();
+  return vals.some(r => String(r[0]).trim() === targetValue);
+}
+
+function checkStep3PendingExists(sheet) {
+  if (!sheet) return false;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return false;
+  const vals = sheet.getRange(2, 7, lastRow - 1, 4).getValues();
+  return vals.some(r => {
+    const winCorp = String(r[0] || "").trim();
+    const aiFlag = r[2];
+    const doneFlag = r[3];
+    return aiFlag === "대상(TRUE)" && doneFlag !== "Y" && winCorp !== "" && winCorp !== "유찰/미확정";
+  });
+}
+
+function makeNormBidKey(bidNo, bidOrd) {
+  const cleanNo = String(bidNo || "").trim().replace(/\s+/g, "");
+  const numOrd = Number(String(bidOrd || "0").trim().replace(/[^0-9]/g, "") || 0);
+  return cleanNo ? `${cleanNo}-${numOrd}` : "";
+}
+
+function checkStep4PendingExists(ss) {
+  const resultSheet = ss.getSheetByName("2_최종결과");
+  if (!resultSheet || resultSheet.getLastRow() < 2) return false;
+
+  const doneBizSet = new Set();
+  const corpSheet = ss.getSheetByName("3_업체정보DB");
+  if (corpSheet && corpSheet.getLastRow() >= 2) {
+    const numCols = Math.max(corpSheet.getLastColumn(), 11);
+    const cVals = corpSheet.getRange(2, 1, corpSheet.getLastRow() - 1, numCols).getValues();
+    for (const r of cVals) {
+      const b = formatBizRegNo(r[0]);
+      const st = String(r[10] || "").trim();
+      if (isValidBizNo(b) && st === "완료") {
+        doneBizSet.add(b);
+      }
+    }
+  }
+
+  const resLastRow = resultSheet.getLastRow();
+  const resLastCol = Math.max(resultSheet.getLastColumn(), 8);
+  const isV53OrLater = resLastCol >= 10 && String(resultSheet.getRange("A1").getValue()).includes("입찰키");
+  const vals = resultSheet.getRange(2, 1, resLastRow - 1, resLastCol).getValues();
+
+  for (const r of vals) {
+    const winBiz = isV53OrLater ? formatBizRegNo(r[7]) : formatBizRegNo(r[6]);
+    if (isValidBizNo(winBiz) && !doneBizSet.has(winBiz)) return true;
+
+    const pBizsRaw = isV53OrLater ? String(r[9] || "") : String(r[7] || "");
+    const pBizs = pBizsRaw.split(",").map(s => formatBizRegNo(s));
+    for (const b of pBizs) {
+      if (isValidBizNo(b) && !doneBizSet.has(b)) return true;
+    }
+  }
+  return false;
+}
+
+function sendCompletionEmailAlarm() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ss.getSheetByName("1_개찰원본");
+  const resultSheet = ss.getSheetByName("2_최종결과");
+  const corpSheet = ss.getSheetByName("3_업체정보DB");
+
+  const totalRaw = rawSheet ? Math.max(0, rawSheet.getLastRow() - 1) : 0;
+  const totalFinal = resultSheet ? Math.max(0, resultSheet.getLastRow() - 1) : 0;
+  const totalCorps = corpSheet ? Math.max(0, corpSheet.getLastRow() - 1) : 0;
+
+  const email = [Session.getEffectiveUser().getEmail()]
+    .map(e => String(e || "").trim())
+    .filter(Boolean)
+    .join(", ");
+  const sheetUrl = ss.getUrl();
+
+  const subject = `[나라장터 수집기 v5.6] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
+  const body = [
+    "안녕하세요, 나라장터 냉동/냉장 입찰 데이터 무인 자동 수집이 모두 완료되었습니다.",
+    "",
+    `- 1_개찰원본 총 수집 건수: ${totalRaw}건`,
+    `- 2_최종결과 최종 추출 건수: ${totalFinal}건`,
+    `- 3_업체정보DB 고유 업체 수: ${totalCorps}개사`,
+    `- 완료 시각: ${new Date().toLocaleString("ko-KR")}`,
+    "",
+    `스프레드시트 바로가기: ${sheetUrl}`
+  ].join("\n");
+
+  MailApp.sendEmail(email, subject, body);
+  Logger.log(`📧 완료 알람 메일 발송 완료: ${email}`);
+}
+
+function isValidBizNo(bizNo) {
+  return String(bizNo || "").replace(/[^0-9]/g, "").length === 10;
+}
+
+function formatBizRegNo(rawBizNo) {
+  const digits = String(rawBizNo || "").replace(/[^0-9]/g, "");
+  if (digits.length === 10) {
+    return `${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`;
+  }
+  return String(rawBizNo || "").trim();
+}
+
+function extractG2bItems(body) {
+  if (!body || !body.items) return [];
+  let rawItems = body.items;
+  if (!Array.isArray(rawItems) && rawItems.item !== undefined) {
+    rawItems = rawItems.item;
+  }
+  if (!rawItems) return [];
+  return Array.isArray(rawItems) ? rawItems : [rawItems];
+}
+
+function getFormattedG2bKey() {
+  const rawKey = CONFIG.G2B_API_KEY.trim();
+  return rawKey.includes("%") ? rawKey : encodeURIComponent(rawKey);
+}
+
+function parseG2bHttpResponse(res) {
+  const code = res.getResponseCode();
+  const text = res.getContentText().trim();
+
+  if (code !== 200) {
+    throw new Error(`HTTP ${code} 응답 오류: ${text.substring(0, 150)}`);
+  }
+
+  if (text.startsWith("<")) {
+    const authMsg = (text.match(/<returnAuthMsg>(.*?)<\/returnAuthMsg>/) || [])[1];
+    const errMsg = (text.match(/<errMsg>(.*?)<\/errMsg>/) || [])[1];
+    throw new Error(authMsg || errMsg || `XML 오류 응답: ${text.substring(0, 150)}`);
+  }
+
+  const json = JSON.parse(text);
+
+  if (json.OpenAPI_ServiceResponse) {
+    const header = json.OpenAPI_ServiceResponse.cmmMsgHeader || {};
+    throw new Error(`${header.errMsg || "API 오류"} (${header.returnAuthMsg || header.returnReasonCode || ""})`);
+  }
+
+  const resHeader = json?.response?.header;
+  if (resHeader && resHeader.resultCode !== "00") {
+    throw new Error(`코드 ${resHeader.resultCode}: ${resHeader.resultMsg || "알 수 없는 오류"}`);
+  }
+
+  return json?.response?.body || {};
+}
+
+function fetchG2bJson(url) {
+  const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  return parseG2bHttpResponse(res);
+}
+
+function splitDateRangeByDays(startStr, endStr, maxDays) {
+  const ranges = [];
+  let cur = new Date(Number(startStr.substring(0, 4)), Number(startStr.substring(4, 6)) - 1, Number(startStr.substring(6, 8)));
+  const end = new Date(Number(endStr.substring(0, 4)), Number(endStr.substring(4, 6)) - 1, Number(endStr.substring(6, 8)));
+
+  while (cur <= end) {
+    const sliceEnd = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + (maxDays - 1));
+    const actualEnd = sliceEnd < end ? sliceEnd : end;
+    ranges.push({ start: formatDateYYYYMMDD(cur), end: formatDateYYYYMMDD(actualEnd) });
+    cur = new Date(actualEnd.getFullYear(), actualEnd.getMonth(), actualEnd.getDate() + 1);
+  }
+  return ranges;
+}
+
+function formatDateYYYYMMDD(date) {
+  return `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function scheduleNextRun(handlerName, minutes) {
+  clearOneTimeTriggersByHandler(handlerName);
+  ScriptApp.newTrigger(handlerName)
+    .timeBased()
+    .after(minutes * 60 * 1000)
+    .create();
+}
+
+function clearOneTimeTriggersByHandler(handlerName) {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (const t of triggers) {
+    if (t.getHandlerFunction() === handlerName && t.getEventType() === ScriptApp.EventType.CLOCK) {
+      ScriptApp.deleteTrigger(t);
+    }
+  }
+  // ops_runDailyPipeline의 경우 매일 정기 실행 트리거를 즉시 복원
+  if (handlerName === "ops_runDailyPipeline") {
+    ScriptApp.newTrigger("ops_runDailyPipeline")
+      .timeBased()
+      .atHour(OPS_CONFIG.DAILY_HOUR)
+      .nearMinute(OPS_CONFIG.DAILY_MINUTE)
+      .everyDays(1)
+      .create();
+  }
+}
+
+function clearTriggersByHandler(handlerName) {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (const t of triggers) {
+    if (t.getHandlerFunction() === handlerName) {
+      ScriptApp.deleteTrigger(t);
+    }
+  }
+}
+
+function clearAllTriggers(silent) {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (const t of triggers) {
+    ScriptApp.deleteTrigger(t);
+  }
+  if (!silent) {
+    safeAlert("⏹ 예약된 모든 자동 이어하기 트리거를 중지했습니다.");
+  }
+}
+
+function safeAlert(message) {
+  try {
+    SpreadsheetApp.getUi().alert(message);
+  } catch (e) {
+    Logger.log("[백그라운드 알림] " + message);
+  }
+}
+
+/* ============================================================================
+- [일일 자동화 확장: 진행중 입찰공고(공사/물품 + 예비가격) + 사전규격 + 메일알림]
+- ============================================================================ */
+
+function ensureUpcomingBidSheet(ss) {
+  const headers = [
+    "입찰키", "구분(공사/물품)", "진행상태", "입찰공고명",
+    "수요기관명", "공고일시", "투찰마감일시", "기초/추정금액(원)",
+    "예비가격(기초금액/예가범위)", "AI판별", "매칭키워드", "최종갱신일시"
+  ];
+  let sheet = ss.getSheetByName("4_진행중_입찰공고");
+  if (!sheet) sheet = ss.insertSheet("4_진행중_입찰공고");
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(headers);
+    sheet.getRange("A1:L1").setFontWeight("bold").setBackground("#fef7e0");
+  }
+  return sheet;
+}
+
+function ensurePreSpecSheet(ss) {
+  const headers = [
+    "사전규격번호", "구분(공사/물품)", "품명(사업명)", "수요기관명",
+    "배정예산액(원)", "접수일시", "의견등록마감일시", "AI판별",
+    "매칭키워드", "최종갱신일시"
+  ];
+  let sheet = ss.getSheetByName("5_사전규격공개");
+  if (!sheet) sheet = ss.insertSheet("5_사전규격공개");
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(headers);
+    sheet.getRange("A1:J1").setFontWeight("bold").setBackground("#f3e8fd");
+  }
+  return sheet;
+}
+
+function parseG2bDateTimeMs(val) {
+  if (!val) return 0;
+  const digits = String(val).replace(/[^0-9]/g, "");
+  if (digits.length >= 12) {
+    const iso = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}T${digits.slice(8, 10)}:${digits.slice(10, 12)}:00+09:00`;
+    const t = Date.parse(iso);
+    return isNaN(t) ? 0 : t;
+  }
+  if (digits.length >= 8) {
+    const iso = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}T23:59:59+09:00`;
+    const t = Date.parse(iso);
+    return isNaN(t) ? 0 : t;
+  }
+  return 0;
+}
+
+function formatReservePriceText(bsisAmt, bgnRate, endRate, fallbackRangeStr) {
+  const base = Number(String(bsisAmt || "0").replace(/[^0-9.-]/g, "")) || 0;
+  const r1 = parseFloat(String(bgnRate || "").replace(/[^0-9.-]/g, ""));
+  const r2 = parseFloat(String(endRate || "").replace(/[^0-9.-]/g, ""));
+
+  if (base > 0 && !isNaN(r1) && !isNaN(r2)) {
+    const low = Math.round(base * (1 + r1 / 100));
+    const high = Math.round(base * (1 + r2 / 100));
+    return `기초 ${base.toLocaleString()}원 (${r1}%~${r2 > 0 ? "+" + r2 : r2}% / ${low.toLocaleString()}~${high.toLocaleString()}원)`;
+  }
+  if (base > 0) {
+    return `기초 ${base.toLocaleString()}원${fallbackRangeStr ? " (" + fallbackRangeStr + ")" : ""}`;
+  }
+  if (fallbackRangeStr) {
+    return `예가범위 ${fallbackRangeStr}`;
+  }
+  return "예가 미공개(추정가 기준)";
+}
+
+function fetchReservePriceMapForBids(bidList, g2bKey) {
+  const resultMap = new Map();
+  if (!bidList || bidList.length === 0) return resultMap;
+
+  const batchSize = 8;
+  for (let i = 0; i < bidList.length; i += batchSize) {
+    const chunk = bidList.slice(i, i + batchSize);
+    const reqs = chunk.map(b => {
+      const op = b.type === "공사"
+        ? "getBidPblancListInfoCnstwkBsisAmount02"
+        : "getBidPblancListInfoThngBsisAmount02";
+      const qs = [
+        `serviceKey=${g2bKey}`,
+        `pageNo=1`,
+        `numOfRows=10`,
+        `type=json`,
+        `inqryDiv=2`,
+        `bidNtceNo=${encodeURIComponent(b.bidNo)}`
+      ].join("&");
+      return {
+        url: `https://apis.data.go.kr/1230000/ad/BidPublicInfoService02/${op}?${qs}`,
+        muteHttpExceptions: true
+      };
+    });
+
+    try {
+      const responses = UrlFetchApp.fetchAll(reqs);
+      for (let j = 0; j < chunk.length; j++) {
+        const b = chunk[j];
+        try {
+          const body = parseG2bHttpResponse(responses[j]);
+          const items = extractG2bItems(body);
+          if (items.length === 0) continue;
+
+          const matched = items.find(it => makeNormBidKey(it.bidNtceNo, it.bidNtceOrd) === b.key) || items[0];
+          const bsisAmt = matched.bssamt || matched.bsisAmt || b.rawBssamt;
+          const bgnRate = matched.rsrvtnPrceRngBgnRate || b.bgnRate;
+          const endRate = matched.rsrvtnPrceRngEndRate || b.endRate;
+
+          const numBase = Number(String(bsisAmt || "0").replace(/[^0-9.-]/g, "")) || 0;
+          const text = formatReservePriceText(numBase, bgnRate, endRate, b.fallbackRange);
+          resultMap.set(b.key, { baseAmt: numBase, reserveText: text });
+        } catch (innerErr) {
+          Logger.log(`[예비가격 상세 조회 생략] ${b.bidKey}: ${innerErr.message}`);
+        }
+      }
+      Utilities.sleep(150);
+    } catch (e) {
+      Logger.log(`[예비가격 배치 경고] ${e.message}`);
+    }
+  }
+
+  return resultMap;
+}
+
+function filterItemsByGeminiForOps(rawCandidates, apiKey) {
+  const decisionMap = new Map();
+  if (!rawCandidates.length) return decisionMap;
+
+  if (!apiKey || apiKey === "KEY") {
+    rawCandidates.forEach(c => decisionMap.set(c.key, "미분류(키없음)"));
+    return decisionMap;
+  }
+
+  const batchSize = CONFIG.GEMINI_BATCH_SIZE || 15;
+  for (let i = 0; i < rawCandidates.length; i += batchSize) {
+    const chunk = rawCandidates.slice(i, i + batchSize);
+    const promptItems = chunk.map((c, idx) => ({
+      rowIdx: idx,
+      type: c.type,
+      title: c.title,
+      instt: c.instt,
+      amount: c.amount,
+      winner: "진행중"
+    }));
+
+    const prompt = `
+너는 공공입찰(나라장터) 데이터 분류 전문가다.
+아래 입찰/사전규격 목록의 공고명(title), 구분(type), 발주기관(instt), 금액(amount)을 종합해 판별하라.
+[대상(isTarget = true)] 냉동/냉장 설비, 저온저장고, 냉동기, 칠러, 유니트쿨러, 쇼케이스, 콜드체인, 공조냉동 공사 및 관련 기기·부품의 구매·설치·교체, 냉동·냉장 탑차, 병원·연구실 초저온냉동고·혈액/백신냉장고 구매·설치.
+[제외(isTarget = false)] 극저온(He/초전도/양자/반도체 공정), 흡수식 냉동기, 식자재·급식·농수축산물 납품, 단순 정비·수리·유지보수·세척·냉매충전·소모품, 일반 건축/토목/전기/소방 부수 언급, 가정용 일반냉장고 단순구매.
+[입력 데이터]
+${JSON.stringify(promptItems)}
+`;
+
+    try {
+      const payload = {
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                rowIdx: { type: "INTEGER" },
+                isTarget: { type: "BOOLEAN" }
+              },
+              required: ["rowIdx", "isTarget"]
+            }
+          }
+        }
+      };
+      const res = fetchGeminiWithRetry(payload, apiKey);
+      if (res.getResponseCode() === 200) {
+        const resJson = JSON.parse(res.getContentText());
+        const rawText = resJson?.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
+        const parsed = JSON.parse(rawText);
+        parsed.forEach(p => {
+          if (chunk[p.rowIdx]) {
+            decisionMap.set(chunk[p.rowIdx].key, p.isTarget ? "대상(TRUE)" : "제외(FALSE)");
+          }
+        });
+      }
+    } catch (e) {
+      Logger.log(`[일일 진행중/사전규격 AI분류 경고] ${e.message}`);
+    }
+
+    chunk.forEach(c => {
+      if (!decisionMap.has(c.key)) decisionMap.set(c.key, "대상(TRUE)");
+    });
+    Utilities.sleep(CONFIG.GEMINI_SLEEP_MS || 5000);
+  }
+
+  return decisionMap;
+}
+
+function ops_collectUpcomingBidsAndSpecs(autoContext) {
+  const startTime = (autoContext && autoContext.startTime) || Date.now();
+  const timeLimit = (autoContext && autoContext.timeLimitMs) || OPS_CONFIG.TIME_LIMIT_MS;
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const bidSheet = ensureUpcomingBidSheet(ss);
+  const specSheet = ensurePreSpecSheet(ss);
+
+  const { startStr, endStr } = ops_getRollingDateRange(OPS_CONFIG.LOOKBACK_DAYS || 7);
+  const g2bKey = getFormattedG2bKey();
+  const nowMs = Date.now();
+  const nowStr = Utilities.formatDate(new Date(nowMs), Session.getScriptTimeZone() || "Asia/Seoul", "yyyy-MM-dd HH:mm");
+
+  const summary = {
+    rangeStr: `${startStr}~${endStr}`,
+    newBids: [],
+    newSpecs: []
+  };
+
+  // 1) 진행중 입찰공고 수집 (공사 / 물품 구분)
+  const bidEndpoints = [
+    { type: "공사", url: "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02/getBidPblancListInfoCnstwkPPSSrch02" },
+    { type: "물품", url: "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02/getBidPblancListInfoThngPPSSrch02" }
+  ];
+
+  const bidCandidatesMap = new Map();
+  try {
+    for (const ep of bidEndpoints) {
+      if (Date.now() - startTime > timeLimit) break;
+      for (const kw of CONFIG.KEYWORDS) {
+        const qs = [
+          `serviceKey=${g2bKey}`,
+          `pageNo=1`,
+          `numOfRows=100`,
+          `type=json`,
+          `inqryDiv=1`,
+          `inqryBgnDt=${startStr}0000`,
+          `inqryEndDt=${endStr}2359`,
+          `bidNtceNm=${encodeURIComponent(kw)}`
+        ].join("&");
+        const body = fetchG2bJson(`${ep.url}?${qs}`);
+        const items = extractG2bItems(body);
+        for (const it of items) {
+          const bidNo = String(it.bidNtceNo || "").trim();
+          const bidOrd = String(it.bidNtceOrd || "00").trim().padStart(2, "0");
+          const normKey = makeNormBidKey(bidNo, bidOrd);
+          if (!normKey) continue;
+
+          const title = String(it.bidNtceNm || "").trim();
+          if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) continue;
+
+          const closeMs = parseG2bDateTimeMs(it.bidClseDt);
+          if (closeMs > 0 && closeMs < nowMs) continue;
+
+          const prev = bidCandidatesMap.get(normKey);
+          const amt = Number(String(it.asignBdgtAmt || it.presmptPrce || "0").replace(/[^0-9.-]/g, "")) || 0;
+          const rawBssamt = it.bssamt || it.bsisAmt || "";
+          const bgnRate = it.rsrvtnPrceRngBgnRate || "";
+          const endRate = it.rsrvtnPrceRngEndRate || "";
+          const fallbackRange = String(it.rsrvtnPrceRng || "").trim();
+          const kwStr = extractMatchedKeywords(title, kw, prev ? prev.kw : "");
+
+          bidCandidatesMap.set(normKey, {
+            key: normKey,
+            bidNo,
+            bidKey: `${bidNo}-${bidOrd}`,
+            type: prev ? prev.type : ep.type,
+            status: "진행중",
+            title,
+            instt: String(it.dminsttNm || it.ntceInsttNm || "").trim(),
+            ntceDt: String(it.bidNtceDt || "").trim(),
+            closeDt: String(it.bidClseDt || "").trim(),
+            amount: amt,
+            rawBssamt,
+            bgnRate,
+            endRate,
+            fallbackRange,
+            reserveText: formatReservePriceText(rawBssamt, bgnRate, endRate, fallbackRange),
+            kw: kwStr || "정보없음"
+          });
+        }
+        Utilities.sleep(150);
+      }
+    }
+  } catch (e) {
+    Logger.log(`⚠️ 진행중 입찰공고 수집 경고(입찰공고정보서비스 활용신청 확인): ${e.message}`);
+  }
+
+  const bidList = Array.from(bidCandidatesMap.values());
+  if (bidList.length > 0 && Date.now() - startTime <= timeLimit) {
+    const aiMap = filterItemsByGeminiForOps(bidList, String(CONFIG.GEMINI_API_KEY || "").trim());
+    const targetBidsForReserve = bidList.filter(b => aiMap.get(b.key) === "대상(TRUE)");
+    const reserveMap = fetchReservePriceMapForBids(targetBidsForReserve, g2bKey);
+
+    const existingBidGrid = bidSheet.getLastRow() >= 2 ? bidSheet.getRange(2, 1, bidSheet.getLastRow() - 1, 12).getValues() : [];
+    const bidIdxMap = new Map();
+    existingBidGrid.forEach((r, idx) => {
+      const p = String(r[0] || "").trim().split("-");
+      const nk = p.length >= 2 ? makeNormBidKey(p[0], p[1]) : String(r[0] || "").trim();
+      if (nk && !bidIdxMap.has(nk)) bidIdxMap.set(nk, idx);
+    });
+
+    for (let r = 0; r < existingBidGrid.length; r++) {
+      const cMs = parseG2bDateTimeMs(existingBidGrid[r][6]);
+      if (cMs > 0 && cMs < nowMs) existingBidGrid[r][2] = "마감";
+    }
+
+    for (const b of bidList) {
+      const aiFlag = aiMap.get(b.key) || "대상(TRUE)";
+      const rInfo = reserveMap.get(b.key);
+      const finalAmt = (rInfo && rInfo.baseAmt > 0 && b.amount === 0) ? rInfo.baseAmt : b.amount;
+      const finalReserveText = rInfo ? rInfo.reserveText : b.reserveText;
+
+      const rowVal = [
+        b.bidKey, b.type, b.status, b.title, b.instt,
+        b.ntceDt, b.closeDt, finalAmt, finalReserveText,
+        aiFlag, b.kw, nowStr
+      ];
+
+      if (bidIdxMap.has(b.key)) {
+        existingBidGrid[bidIdxMap.get(b.key)] = rowVal;
+      } else {
+        bidIdxMap.set(b.key, existingBidGrid.length);
+        existingBidGrid.push(rowVal);
+        if (aiFlag === "대상(TRUE)") {
+          summary.newBids.push({
+            bidKey: b.bidKey,
+            type: b.type,
+            title: b.title,
+            instt: b.instt,
+            closeDt: b.closeDt,
+            amount: finalAmt,
+            reserveText: finalReserveText,
+            kw: b.kw
+          });
+        }
+      }
+    }
+
+    if (existingBidGrid.length > 0) {
+      bidSheet.getRange(2, 1, existingBidGrid.length, 12).setValues(existingBidGrid);
+    }
+  }
+
+  // 2) 사전규격공개 수집 (공사 / 물품 구분)
+  const specEndpoints = [
+    { type: "공사", url: "https://apis.data.go.kr/1230000/ao/HrcspSsstndrdInfoService/getPublicPrcureThngInfoCnstwkPPSSrch" },
+    { type: "물품", url: "https://apis.data.go.kr/1230000/ao/HrcspSsstndrdInfoService/getPublicPrcureThngInfoThngPPSSrch" }
+  ];
+
+  const specCandidatesMap = new Map();
+  try {
+    for (const ep of specEndpoints) {
+      if (Date.now() - startTime > timeLimit) break;
+      for (const kw of CONFIG.KEYWORDS) {
+        const qs = [
+          `serviceKey=${g2bKey}`,
+          `pageNo=1`,
+          `numOfRows=100`,
+          `type=json`,
+          `inqryDiv=1`,
+          `inqryBgnDt=${startStr}0000`,
+          `inqryEndDt=${endStr}2359`,
+          `prdctClsfcNoNm=${encodeURIComponent(kw)}`
+        ].join("&");
+        const body = fetchG2bJson(`${ep.url}?${qs}`);
+        const items = extractG2bItems(body);
+        for (const it of items) {
+          const specNo = String(it.bfSpecRgstNo || it.refNo || "").trim();
+          const title = String(it.prdctClsfcNoNm || it.bidNtceNm || it.refNm || "").trim();
+          const key = specNo || `${ep.type}_${title}`;
+          if (!key || !title) continue;
+          if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) continue;
+
+          const closeMs = parseG2bDateTimeMs(it.opninRgstClseDt || it.rcptEndDt);
+          if (closeMs > 0 && closeMs < nowMs) continue;
+
+          const prev = specCandidatesMap.get(key);
+          const amt = Number(String(it.asignBdgtAmt || it.bdgtAmt || "0").replace(/[^0-9.-]/g, "")) || 0;
+          const kwStr = extractMatchedKeywords(title, kw, prev ? prev.kw : "");
+
+          specCandidatesMap.set(key, {
+            key,
+            specNo: specNo || "미부여",
+            type: prev ? prev.type : ep.type,
+            title,
+            instt: String(it.dminsttNm || it.rcptInsttNm || "").trim(),
+            amount: amt,
+            rcptDt: String(it.rcptDt || it.rgstDt || "").trim(),
+            closeDt: String(it.opninRgstClseDt || it.rcptEndDt || "").trim(),
+            kw: kwStr || "정보없음"
+          });
+        }
+        Utilities.sleep(150);
+      }
+    }
+  } catch (e) {
+    Logger.log(`⚠️ 사전규격공개 수집 경고(사전규격정보서비스 활용신청 확인): ${e.message}`);
+  }
+
+  const specList = Array.from(specCandidatesMap.values());
+  if (specList.length > 0 && Date.now() - startTime <= timeLimit) {
+    const aiMap = filterItemsByGeminiForOps(specList, String(CONFIG.GEMINI_API_KEY || "").trim());
+    const existingSpecGrid = specSheet.getLastRow() >= 2 ? specSheet.getRange(2, 1, specSheet.getLastRow() - 1, 10).getValues() : [];
+    const specIdxMap = new Map();
+    existingSpecGrid.forEach((r, idx) => {
+      const k = String(r[0] || "").trim() && String(r[0] || "").trim() !== "미부여"
+        ? String(r[0] || "").trim()
+        : `${String(r[1] || "").trim()}_${String(r[2] || "").trim()}`;
+      if (k && !specIdxMap.has(k)) specIdxMap.set(k, idx);
+    });
+
+    for (const s of specList) {
+      const aiFlag = aiMap.get(s.key) || "대상(TRUE)";
+      const rowVal = [
+        s.specNo, s.type, s.title, s.instt, s.amount,
+        s.rcptDt, s.closeDt, aiFlag, s.kw, nowStr
+      ];
+      if (specIdxMap.has(s.key)) {
+        existingSpecGrid[specIdxMap.get(s.key)] = rowVal;
+      } else {
+        specIdxMap.set(s.key, existingSpecGrid.length);
+        existingSpecGrid.push(rowVal);
+        if (aiFlag === "대상(TRUE)") {
+          summary.newSpecs.push({
+            specNo: s.specNo,
+            type: s.type,
+            title: s.title,
+            instt: s.instt,
+            amount: s.amount,
+            closeDt: s.closeDt,
+            kw: s.kw
+          });
+        }
+      }
+    }
+
+    if (existingSpecGrid.length > 0) {
+      specSheet.getRange(2, 1, existingSpecGrid.length, 10).setValues(existingSpecGrid);
+    }
+  }
+
+  return summary;
+}
+
+function sendDailyNewUpcomingEmail(summary) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetUrl = "https://docs.google.com/spreadsheets/d/1SkuSpoV8eQuFpbp8sOcx_qWl2MzZcRsS_OwUhgQgjNc/edit";
+  const extraEmails = Array.isArray(OPS_CONFIG.NOTIFY_EMAILS) ? OPS_CONFIG.NOTIFY_EMAILS : [];
+  const recipients = Array.from(new Set(
+    [Session.getEffectiveUser().getEmail(), ...extraEmails]
+      .map(e => String(e || "").trim())
+      .filter(Boolean)
+  )).join(", ");
+
+  if (!recipients) {
+    Logger.log("⚠️ 신규 공고 알림 메일 수신자가 설정되지 않아 발송을 건너뜁니다.");
+    return;
+  }
+
+  const bidCnt = summary.newBids.length;
+  const specCnt = summary.newSpecs.length;
+  const subject = `[나라장터 수집기 v5.6] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
+
+  const lines = [
+    `안녕하세요, 나라장터 일일 자동 수집 결과 새로운 대상 공고/사전규격이 등록되었습니다.`,
+    `- 조회 구간: ${summary.rangeStr}`,
+    `- 신규 진행중 입찰공고: ${bidCnt}건`,
+    `- 신규 사전규격공개: ${specCnt}건`,
+    ""
+  ];
+
+  if (bidCnt > 0) {
+    lines.push("========================================");
+    lines.push("[1. 신규 진행중 입찰공고 (투찰 마감 전)]");
+    lines.push("========================================");
+    summary.newBids.forEach((b, idx) => {
+      lines.push(`${idx + 1}. [${b.type}] ${b.title} (${b.bidKey})`);
+      lines.push(`   - 수요기관: ${b.instt || "미기재"}`);
+      lines.push(`   - 투찰마감: ${b.closeDt || "미기재"}`);
+      lines.push(`   - 예비가격: ${b.reserveText}`);
+      lines.push(`   - 키워드: ${b.kw}`);
+      lines.push("");
+    });
+  }
+
+  if (specCnt > 0) {
+    lines.push("========================================");
+    lines.push("[2. 신규 사전규격공개]");
+    lines.push("========================================");
+    summary.newSpecs.forEach((s, idx) => {
+      const budgetStr = s.amount > 0 ? `${Number(s.amount).toLocaleString()}원` : "미기재";
+      lines.push(`${idx + 1}. [${s.type}] ${s.title} (규격번호: ${s.specNo})`);
+      lines.push(`   - 수요기관: ${s.instt || "미기재"}`);
+      lines.push(`   - 배정예산: ${budgetStr}`);
+      lines.push(`   - 의견마감: ${s.closeDt || "미기재"}`);
+      lines.push(`   - 키워드: ${s.kw}`);
+      lines.push("");
+    });
+  }
+
+  lines.push(`스프레드시트 바로가기: ${sheetUrl}`);
+
+  MailApp.sendEmail(recipients, subject, lines.join("\n"));
+  Logger.log(`📧 신규 입찰공고/사전규격 알림 메일 발송 완료 (${recipients})`);
+}
+
+/* ============================================================================
+- [3_업체정보DB 고도화: O열(물품/공사 구분) + P~R열(가중치 미적용 우선순위)]
+- ============================================================================ */
+
+function runCorpEnhancementAll() {
+  backfillCorpBidTypes(true);
+  calculateCorpPriorities(false);
+}
+
+function backfillCorpBidTypes(silent = false) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const s1 = ss.getSheetByName("1_개찰원본");
+  const s2 = ss.getSheetByName("2_최종결과");
+  const s3 = ss.getSheetByName("3_업체정보DB");
+  if (!s2 || !s3 || s2.getLastRow() < 2 || s3.getLastRow() < 2) return;
+
+  s3.getRange("O1").setValue("구분(물품/공사)").setFontWeight("bold").setBackground("#ceead6");
+
+  const typeByBidKey = new Map();
+  if (s1 && s1.getLastRow() >= 2) {
+    const r1 = s1.getRange(2, 1, s1.getLastRow() - 1, 3).getValues();
+    for (const r of r1) {
+      const no = String(r[0] || "").trim();
+      const ord = String(Number(String(r[1] || "0").trim() || 0));
+      const t = String(r[2] || "").trim();
+      if (no && t) typeByBidKey.set(`${no}-${ord}`, t);
+    }
+  }
+
+  const r2 = s2.getRange(2, 1, s2.getLastRow() - 1, 10).getValues();
+  const seenBid = new Set();
+  const bizTypes = new Map();
+
+  const addType = (biz, t) => {
+    if (!isValidBizNo(biz) || !t) return;
+    if (!bizTypes.has(biz)) bizTypes.set(biz, new Set());
+    bizTypes.get(biz).add(t);
+  };
+
+  for (const r of r2) {
+    const rawKey = String(r[0] || "").trim();
+    if (!rawKey) continue;
+    const p = rawKey.split("-");
+    const normKey = p.length >= 2 ? `${p[0].trim()}-${String(Number(p[1].trim() || 0))}` : rawKey;
+    if (seenBid.has(normKey)) continue;
+    seenBid.add(normKey);
+
+    const bidType = typeByBidKey.get(normKey) || String(r[3] || "").trim();
+    const winBiz = formatBizRegNo(r[7]);
+    const pBizs = String(r[9] || "").split(",").map(s => formatBizRegNo(s)).filter(isValidBizNo);
+
+    if (isValidBizNo(winBiz)) addType(winBiz, bidType);
+    pBizs.forEach(b => addType(b, bidType));
+  }
+
+  const s3Last = s3.getLastRow();
+  const bizCol = s3.getRange(2, 1, s3Last - 1, 1).getValues();
+  const outO = bizCol.map(r => {
+    const biz = formatBizRegNo(r[0]);
+    const set = bizTypes.get(biz);
+    if (!set || set.size === 0) return ["기타"];
+    if (set.size > 1) return ["물품/공사"];
+    return [Array.from(set)[0]];
+  });
+
+  s3.getRange(2, 15, s3Last - 1, 1).setValues(outO);
+  if (!silent) safeAlert("✅ 3_업체정보DB O열(구분(물품/공사)) 반영 완료");
+}
+
+function calculateCorpPriorities(silent = false) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const s2 = ss.getSheetByName("2_최종결과");
+  const s3 = ss.getSheetByName("3_업체정보DB");
+  if (!s2 || !s3 || s2.getLastRow() < 2 || s3.getLastRow() < 2) {
+    if (!silent) safeAlert("2_최종결과 또는 3_업체정보DB에 데이터가 없습니다.");
+    return;
+  }
+
+  s3.getRange("P1:R1")
+    .setValues([["추천우선순위", "종합점수", "키워드별우선순위"]])
+    .setFontWeight("bold")
+    .setBackground("#ceead6");
+
+  const RECENT_DAYS = 180;
+  const recentCutoffMs = Date.now() - RECENT_DAYS * 24 * 60 * 60 * 1000;
+
+  const parseDateMs = (v) => {
+    if (!v) return 0;
+    if (v instanceof Date) return isNaN(v.getTime()) ? 0 : v.getTime();
+    const s = String(v).trim().replace(/[^0-9]/g, "");
+    if (s.length >= 8) {
+      const d = new Date(`${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`);
+      return isNaN(d.getTime()) ? 0 : d.getTime();
+    }
+    const t = Date.parse(String(v));
+    return isNaN(t) ? 0 : t;
+  };
+
+  const fmtAmtShort = (amt) => {
+    const n = Number(amt) || 0;
+    if (n >= 100000000) return `${(n / 100000000).toFixed(1)}억`;
+    if (n >= 10000) return `${Math.round(n / 10000)}만`;
+    return `${n}`;
+  };
+
+  const ensureKw = (kwMap, kw) => {
+    if (!kwMap.has(kw)) kwMap.set(kw, { bid: 0, win: 0, amt: 0, lastMs: 0 });
+    return kwMap.get(kw);
+  };
+
+  const ensureCorp = (corpMap, biz) => {
+    if (!corpMap.has(biz)) corpMap.set(biz, { bid: 0, win: 0, amt: 0, lastMs: 0, kwMap: new Map() });
+    return corpMap.get(biz);
+  };
+
+  const resRows = s2.getRange(2, 1, s2.getLastRow() - 1, Math.max(s2.getLastColumn(), 13)).getValues();
+  const seenBidKeys = new Set();
+  const corpStats = new Map();
+
+  for (const r of resRows) {
+    const rawKey = String(r[0] || "").trim();
+    if (!rawKey) continue;
+    const p = rawKey.split("-");
+    const normKey = p.length >= 2 ? `${p[0].trim()}-${String(Number(p[1].trim() || 0))}` : rawKey;
+    if (seenBidKeys.has(normKey)) continue;
+    seenBidKeys.add(normKey);
+
+    const openMs = parseDateMs(r[4]);
+    const amt = Number(String(r[5] || "0").replace(/[^0-9.-]/g, "")) || 0;
+    const winBiz = formatBizRegNo(r[7]);
+    const pBizs = String(r[9] || "").split(",").map(s => formatBizRegNo(s)).filter(isValidBizNo);
+    const kws = (!r[12] || String(r[12]).trim() === "정보없음")
+      ? []
+      : String(r[12]).split(",").map(s => s.replace(/\(\d+\)$/, "").trim()).filter(Boolean);
+
+    const allBiz = new Set(pBizs);
+    if (isValidBizNo(winBiz)) allBiz.add(winBiz);
+
+    for (const biz of allBiz) {
+      const c = ensureCorp(corpStats, biz);
+      c.bid += 1;
+      if (openMs > c.lastMs) c.lastMs = openMs;
+      if (biz === winBiz) {
+        c.win += 1;
+        c.amt += amt;
+      }
+
+      for (const kw of kws) {
+        const kwEntry = ensureKw(c.kwMap, kw);
+        kwEntry.bid += 1;
+        if (openMs > kwEntry.lastMs) kwEntry.lastMs = openMs;
+        if (biz === winBiz) {
+          kwEntry.win += 1;
+          kwEntry.amt += amt;
+        }
+      }
+    }
+  }
+
+  const scoreUnit = (bid, win, amt, lastMs) => {
+    const winScore = Math.min(35, win * 12);
+    const amtMillion = Math.max(0, amt / 1000000);
+    const amtScore = Math.min(25, Math.log10(amtMillion + 1) * 10);
+    const bidScore = Math.min(20, bid * 4);
+    const recentScore = (lastMs > 0 && lastMs >= recentCutoffMs) ? 15 : 0;
+    return Math.min(95, winScore + amtScore + bidScore + recentScore);
+  };
+
+  const s3Last = s3.getLastRow();
+  const bizCol = s3.getRange(2, 1, s3Last - 1, 1).getValues();
+  const outPQR = [];
+
+  for (let i = 0; i < bizCol.length; i++) {
+    const biz = formatBizRegNo(bizCol[i][0]);
+    const c = corpStats.get(biz);
+
+    if (!c) {
+      outPQR.push(["C등급", 0, ""]);
+      continue;
+    }
+
+    const kwList = Array.from(c.kwMap.entries()).map(([kw, k]) => ({
+      kw,
+      bid: k.bid,
+      win: k.win,
+      amt: k.amt,
+      score: Math.round(scoreUnit(k.bid, k.win, k.amt, k.lastMs))
+    }));
+
+    kwList.sort((a, b) => (b.score - a.score) || (b.win - a.win) || (b.amt - a.amt));
+
+    const topKwScore = kwList.length > 0 ? kwList[0].score : 0;
+    const extraBidScore = Math.min(10, c.bid * 1.5);
+    const extraWinScore = c.win * 5;
+    const extraRecentScore = (c.lastMs > 0 && c.lastMs >= recentCutoffMs) ? 5 : 0;
+    const totalScore = Math.min(100, Math.round(topKwScore * 0.7 + extraBidScore + extraWinScore + extraRecentScore));
+
+    let grade = "C등급";
+    if (totalScore >= 75) grade = "S등급";
+    else if (totalScore >= 55) grade = "A등급";
+    else if (totalScore >= 35) grade = "B등급";
+
+    const rankText = kwList
+      .map((item, idx) => `${item.kw}[${idx + 1}순위·${item.score}점/낙찰${item.win}·${fmtAmtShort(item.amt)}]`)
+      .join(", ");
+
+    outPQR.push([grade, totalScore, rankText]);
+  }
+
+  s3.getRange(2, 16, s3Last - 1, 3).setValues(outPQR);
+  if (!silent) {
+    safeAlert(`✅ 우선순위 산출 완료 (가중치 미적용)\n집계 공고: ${seenBidKeys.size}건 / 반영 업체: ${bizCol.length}개사`);
+  }
+}
+
+/*
+function runOnceRemoveDuplicates() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logs = [];
+
+  // 1. 1_개찰원본 (키: A열 공고번호 + B열 숫자차수)
+  const s1 = ss.getSheetByName("1_개찰원본");
+  if (s1 && s1.getLastRow() >= 2) {
+    const lastRow = s1.getLastRow();
+    const lastCol = s1.getLastColumn();
+    const vals = s1.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const seen = new Set();
+    const out = [];
+    let removed = 0;
+
+    for (const r of vals) {
+      const no = String(r[0] || "").trim().replace(/\s+/g, "");
+      const ord = String(Number(String(r[1] || "0").trim() || 0));
+      if (!no) {
+        out.push(r);
+        continue;
+      }
+      const key = `${no}-${ord}`;
+      if (seen.has(key)) {
+        removed++;
+        continue;
+      }
+      seen.add(key);
+      out.push(r);
+    }
+
+    if (removed > 0) {
+      s1.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+      s1.getRange(2, 1, out.length, lastCol).setValues(out);
+    }
+    logs.push(`1_개찰원본: 중복 ${removed}건 제거 (남은 ${out.length}건)`);
+  }
+
+  // 2. 2_최종결과 (키: A열 입찰키 정규화)
+  const s2 = ss.getSheetByName("2_최종결과");
+  if (s2 && s2.getLastRow() >= 2) {
+    const lastRow = s2.getLastRow();
+    const lastCol = s2.getLastColumn();
+    const vals = s2.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const seen = new Set();
+    const out = [];
+    let removed = 0;
+
+    for (const r of vals) {
+      const raw = String(r[0] || "").trim();
+      if (!raw) {
+        out.push(r);
+        continue;
+      }
+      const p = raw.split("-");
+      const key = p.length >= 2 ? `${p[0].trim()}-${String(Number(p[1].trim() || 0))}` : raw;
+      if (seen.has(key)) {
+        removed++;
+        continue;
+      }
+      seen.add(key);
+      out.push(r);
+    }
+
+    if (removed > 0) {
+      s2.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+      s2.getRange(2, 1, out.length, lastCol).setValues(out);
+    }
+    logs.push(`2_최종결과: 중복 ${removed}건 제거 (남은 ${out.length}건)`);
+  }
+
+  // 3. 3_업체정보DB (키: A열 사업자번호 10자리 숫자, L열 등급 보존)
+  const s3 = ss.getSheetByName("3_업체정보DB");
+  if (s3 && s3.getLastRow() >= 2) {
+    const lastRow = s3.getLastRow();
+    const lastCol = s3.getLastColumn();
+    const vals = s3.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const idxMap = new Map();
+    const out = [];
+    let removed = 0;
+
+    for (const r of vals) {
+      const biz = String(r[0] || "").replace(/[^0-9]/g, "");
+      if (biz.length !== 10) {
+        out.push(r);
+        continue;
+      }
+      if (idxMap.has(biz)) {
+        const idx = idxMap.get(biz);
+        if (lastCol >= 12 && !String(out[idx][11] || "").trim() && String(r[11] || "").trim()) {
+          out[idx][11] = r[11];
+        }
+        removed++;
+        continue;
+      }
+      idxMap.set(biz, out.length);
+      out.push(r);
+    }
+
+    if (removed > 0) {
+      s3.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+      s3.getRange(2, 1, out.length, lastCol).setValues(out);
+    }
+    logs.push(`3_업체정보DB: 중복 ${removed}개사 제거 (남은 ${out.length}개사)`);
+  }
+
+  Logger.log(logs.join("\n"));
+  try {
+    SpreadsheetApp.getUi().alert("✅ 중복 제거 완료\n\n" + logs.join("\n"));
+  } catch (e) {}
+}
+*/
+
+/*
+function runOnceRecountCorpStatsFixed() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const s2 = ss.getSheetByName("2_최종결과");
+  const s3 = ss.getSheetByName("3_업체정보DB");
+  if (!s2 || !s3 || s2.getLastRow() < 2 || s3.getLastRow() < 2) {
+    safeAlert("2_최종결과 또는 3_업체정보DB 데이터가 없습니다.");
+    return;
+  }
+
+  // 3_업체정보DB 1행 헤더에서 대상 열 인덱스(0-based) 자동 찾기
+  const s3Headers = s3.getRange(1, 1, 1, s3.getLastColumn()).getValues()[0].map(h => String(h || "").trim());
+  const summaryColIdx = s3Headers.findIndex(h => h.includes("입찰참여요약") || h.includes("참여요약"));
+  const kwColIdx = s3Headers.findIndex(h => h.includes("주요참여키워드") || h.includes("참여키워드"));
+
+  if (summaryColIdx === -1 && kwColIdx === -1) {
+    safeAlert("3_업체정보DB 1행에서 '입찰참여요약' 또는 '주요참여키워드' 헤더를 찾지 못했습니다.\n헤더: " + s3Headers.join(" | "));
+    return;
+  }
+
+  const resRows = s2.getRange(2, 1, s2.getLastRow() - 1, Math.max(s2.getLastColumn(), 13)).getValues();
+  const seenBid = new Set();
+  const stats = new Map();
+
+  const ensure = (biz) => {
+    if (!stats.has(biz)) stats.set(biz, { win: 0, bid: 0, amt: 0, kwMap: new Map() });
+    return stats.get(biz);
+  };
+
+  for (const r of resRows) {
+    const rawKey = String(r[0] || "").trim();
+    if (!rawKey) continue;
+    const p = rawKey.split("-");
+    const normKey = p.length >= 2 ? `${p[0].trim()}-${String(Number(p[1].trim() || 0))}` : rawKey;
+    if (seenBid.has(normKey)) continue;
+    seenBid.add(normKey);
+
+    const amt = Number(String(r[5] || "0").replace(/[^0-9.-]/g, "")) || 0;
+    const winBiz = String(r[7] || "").replace(/[^0-9]/g, "");
+    const pBizs = String(r[9] || "")
+      .split(",")
+      .map(s => s.replace(/[^0-9]/g, ""))
+      .filter(b => b.length === 10);
+    const kws = (!r[12] || String(r[12]).trim() === "정보없음")
+      ? []
+      : String(r[12]).split(",").map(s => s.replace(/\(\d+\)$/, "").trim()).filter(Boolean);
+
+    const allBiz = new Set(pBizs);
+    if (winBiz.length === 10) allBiz.add(winBiz);
+
+    for (const biz of allBiz) {
+      const st = ensure(biz);
+      st.bid += 1;
+      if (biz === winBiz) {
+        st.win += 1;
+        st.amt += amt;
+      }
+      for (const kw of kws) {
+        st.kwMap.set(kw, (st.kwMap.get(kw) || 0) + 1);
+      }
+    }
+  }
+
+  const corpLastRow = s3.getLastRow();
+  const corpLastCol = s3.getLastColumn();
+  const corpRows = s3.getRange(2, 1, corpLastRow - 1, corpLastCol).getValues();
+  let matchedCount = 0;
+
+  for (let i = 0; i < corpRows.length; i++) {
+    const biz = String(corpRows[i][0] || "").replace(/[^0-9]/g, "");
+    const st = stats.get(biz);
+    if (!st) continue;
+    matchedCount++;
+
+    if (summaryColIdx !== -1) {
+      const eok = st.amt >= 100000000
+        ? `${(st.amt / 100000000).toFixed(1)}억`
+        : `${Math.round(st.amt / 10000)}만`;
+      corpRows[i][summaryColIdx] = `참여 ${st.bid}회 / 낙찰 ${st.win}회 (${eok})`;
+    }
+
+    if (kwColIdx !== -1 && st.kwMap.size > 0) {
+      corpRows[i][kwColIdx] = Array.from(st.kwMap.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, cnt]) => `${k}(${cnt})`)
+        .join(", ");
+    }
+  }
+
+  s3.getRange(2, 1, corpLastRow - 1, corpLastCol).setValues(corpRows);
+  safeAlert(
+    `✅ 리카운트 완료\n` +
+    `- 유니크 공고 집계: ${seenBid.size}건\n` +
+    `- 매칭된 업체 수: ${matchedCount} / ${corpRows.length}개사\n` +
+    `- 반영 열: 요약=${summaryColIdx >= 0 ? (summaryColIdx + 1) + "열" : "미발견"}, 키워드=${kwColIdx >= 0 ? (kwColIdx + 1) + "열" : "미발견"}`
+  );
+}
+*/
