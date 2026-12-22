@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * [v5.7 통합판] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
+ * [v5.8] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
  * - 초기 적재: 1(병렬수집 + K열 키워드) → 2(AI분류) → 3(병렬 Upsert A~M) → 4(병렬 Upsert A~N)
  * - 운영 전환: 매일 최근 N일 증분 수집 → AI분류 → Upsert → 키워드집계 → 공유시트 동적 미러링
  * - 기존 적재/정제 데이터 및 수기 CRM 리드등급(L열) 무손실 보존
@@ -81,7 +81,7 @@ const MIRROR_CONFIG = {
  */
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
-  ui.createMenu("❄️ 나라장터 수집기 v5.7")
+  ui.createMenu("❄️ 나라장터 수집기 v5.8")
     .addItem("0. 시트 및 상태 전체 초기화 (주의: 데이터 삭제)", "setupSheets")
     .addItem("0-1. API 연결 사전 진단 (필수)", "testAllApis")
     .addSeparator()
@@ -141,7 +141,7 @@ function setupSheets() {
     "STEP4_UNREGISTERED", "GEMINI_AUTH_INVALID"
   ].forEach(k => props.deleteProperty(k));
 
-  safeAlert("✅ [v5.7] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
+  safeAlert("✅ [v5.8] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
 }
 
 function ensureRawSheet(ss, clearExisting) {
@@ -742,7 +742,7 @@ function testAllApis() {
     results.push(`❌ 2단계 Gemini API 오류: ${e.message}`);
   }
 
-  safeAlert("[v5.7 API 사전 진단 결과]\n\n" + results.join("\n\n"));
+  safeAlert("[v5.8 API 사전 진단 결과]\n\n" + results.join("\n\n"));
 }
 
 /* ============================================================================
@@ -1898,7 +1898,7 @@ function sendCompletionEmailAlarm() {
     .join(", ");
   const sheetUrl = ss.getUrl();
 
-  const subject = `[나라장터 수집기 v5.7] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
+  const subject = `[나라장터 수집기 v5.8] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
   const body = [
     "안녕하세요, 나라장터 냉동/냉장 입찰 데이터 무인 자동 수집이 모두 완료되었습니다.",
     "",
@@ -2516,7 +2516,7 @@ function sendDailyNewUpcomingEmail(summary) {
 
   const bidCnt = summary.newBids.length;
   const specCnt = summary.newSpecs.length;
-  const subject = `[나라장터 수집기 v5.7] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
+  const subject = `[나라장터 수집기 v5.8] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
 
   const lines = [
     `안녕하세요, 나라장터 일일 자동 수집 결과 새로운 대상 공고/사전규격이 등록되었습니다.`,
