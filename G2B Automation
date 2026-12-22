@@ -70,7 +70,7 @@ const OPS_CONFIG = {
  */
 const MIRROR_CONFIG = {
   // 동적 미러링을 받을 공유용 스프레드시트 ID (URL의 /d/ 와 /edit 사이의 문자열)
-  TARGET_SPREADSHEET_ID: "1SkuSpoV8eQuFpbp8sOcx_qWl2MzZcRsS_OwUhgQgjNc",
+  TARGET_SPREADSHEET_ID: "시트ID",
 
   // 미러링할 탭 목록
   SYNC_SHEETS: ["2_최종결과", "3_업체정보DB", "4_진행중_입찰공고", "5_사전규격공개"]
