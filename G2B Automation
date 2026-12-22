@@ -209,6 +209,216 @@ function ensureCorpSheet(ss, clearExisting) {
   return sheet;
 }
 
+function loadExistingRawState(rawSheet) {
+  const existingRowMap = new Map();
+  const existingGrid = [];
+  const lastRow = rawSheet.getLastRow();
+
+  if (lastRow < 2) return { existingRowMap, existingGrid };
+
+  const numCols = Math.max(rawSheet.getLastColumn(), 11);
+  const loaded = rawSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  loaded.forEach((loadedRow, gridIdx) => {
+    const normalized = [];
+    for (let c = 0; c < 11; c++) {
+      normalized.push(c < loadedRow.length ? loadedRow[c] : "");
+    }
+    existingGrid.push(normalized);
+
+    const key = makeNormBidKey(normalized[0], normalized[1]);
+    if (key && !existingRowMap.has(key)) {
+      existingRowMap.set(key, { gridIdx, kw: String(normalized[10] || "") });
+    }
+  });
+
+  return { existingRowMap, existingGrid };
+}
+
+function buildOpeningTaskQueue(startStr, endStr) {
+  const endpoints = [
+    { type: "공사", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoCnstwkPPSSrch" },
+    { type: "물품", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoThngPPSSrch" }
+  ];
+  const dateRanges = splitDateRangeByDays(startStr, endStr, CONFIG.MAX_DAYS_PER_CALL);
+  const taskQueue = [];
+
+  endpoints.forEach(ep => {
+    CONFIG.KEYWORDS.forEach(keyword => {
+      dateRanges.forEach(range => {
+        taskQueue.push({
+          type: ep.type,
+          url: ep.url,
+          keyword,
+          start: range.start,
+          end: range.end
+        });
+      });
+    });
+  });
+
+  return taskQueue;
+}
+
+function collectOpeningResults(options) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const rawSheet = ensureRawSheet(ss, false);
+  const props = PropertiesService.getScriptProperties();
+  const startTime = options.startTime || Date.now();
+  const timeLimit = options.timeLimit || CONFIG.TIME_LIMIT_MS;
+  const taskQueue = buildOpeningTaskQueue(options.startStr, options.endStr);
+  const savedIdx = Number(props.getProperty(options.stateKey) || "0");
+
+  if (savedIdx >= taskQueue.length) {
+    if (options.doneProperty) props.setProperty(options.doneProperty, "true");
+    if (!options.isAuto) safeAlert(options.doneMessage);
+    return "DONE";
+  }
+
+  const { existingRowMap, existingGrid } = loadExistingRawState(rawSheet);
+  let appendBuffer = [];
+  let dirtyExistingKw = false;
+  let totalAdded = 0;
+
+  const flushBuffer = () => {
+    if (dirtyExistingKw && existingGrid.length > 0) {
+      rawSheet.getRange(2, 11, existingGrid.length, 1)
+        .setValues(existingGrid.map(row => [row[10]]));
+      dirtyExistingKw = false;
+    }
+    if (appendBuffer.length === 0) return;
+
+    const startAppendRow = rawSheet.getLastRow() + 1;
+    rawSheet.getRange(startAppendRow, 1, appendBuffer.length, 11).setValues(appendBuffer);
+    appendBuffer.forEach(row => {
+      const key = makeNormBidKey(row[0], row[1]);
+      existingRowMap.set(key, { gridIdx: existingGrid.length, kw: String(row[10] || "") });
+      existingGrid.push(row);
+    });
+    totalAdded += appendBuffer.length;
+    appendBuffer = [];
+  };
+
+  const processItems = (task, items) => {
+    items.forEach(item => {
+      const bidNo = String(item.bidNtceNo || "").trim();
+      const bidOrd = String(item.bidNtceOrd || "00").trim().padStart(2, "0");
+      if (!bidNo) return;
+
+      const uniqueKey = makeNormBidKey(bidNo, bidOrd);
+      const title = String(item.bidNtceNm || "").trim();
+      if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) return;
+
+      if (existingRowMap.has(uniqueKey)) {
+        const info = existingRowMap.get(uniqueKey);
+        const mergedKw = extractMatchedKeywords(title, task.keyword, info.kw);
+        if (mergedKw && mergedKw !== info.kw) {
+          info.kw = mergedKw;
+          if (existingGrid[info.gridIdx]) {
+            existingGrid[info.gridIdx][10] = mergedKw;
+            dirtyExistingKw = true;
+          }
+        }
+        return;
+      }
+
+      let winner = "유찰/미확정";
+      let amount = 0;
+      if (item.opengCorpInfo) {
+        const parts = String(item.opengCorpInfo).split("^");
+        if (parts[0] && parts[0].trim()) winner = parts[0].trim();
+        if (parts[3] && !isNaN(Number(parts[3]))) amount = Number(parts[3]);
+      }
+
+      const matchedKw = extractMatchedKeywords(title, task.keyword, "");
+      existingRowMap.set(uniqueKey, { gridIdx: null, kw: matchedKw });
+      appendBuffer.push([
+        bidNo, bidOrd, task.type, title,
+        item.dminsttNm || item.ntceInsttNm || "",
+        amount, winner, item.opengDt || "", "대기", "N", matchedKw
+      ]);
+    });
+  };
+
+  const g2bKey = getFormattedG2bKey();
+  const batchSize = CONFIG.STEP1_BATCH || 8;
+
+  for (let i = savedIdx; i < taskQueue.length; i += batchSize) {
+    if (Date.now() - startTime > timeLimit) {
+      flushBuffer();
+      props.setProperty(options.stateKey, String(i));
+      if (!options.isAuto) {
+        scheduleNextRun(options.timeoutHandler, 1);
+        safeAlert(options.timeoutMessage(i, taskQueue.length, totalAdded));
+      }
+      return "TIMEOUT";
+    }
+
+    const chunkTasks = taskQueue.slice(i, i + batchSize);
+    const reqs = chunkTasks.map(task => {
+      const qs = [
+        `serviceKey=${g2bKey}`,
+        `pageNo=1`,
+        `numOfRows=100`,
+        `type=json`,
+        `inqryDiv=1`,
+        `inqryBgnDt=${task.start}0000`,
+        `inqryEndDt=${task.end}2359`,
+        `bidNtceNm=${encodeURIComponent(task.keyword)}`
+      ].join("&");
+      return { url: `${task.url}?${qs}`, muteHttpExceptions: true };
+    });
+
+    try {
+      const responses = UrlFetchApp.fetchAll(reqs);
+      chunkTasks.forEach((task, taskIdx) => {
+        const body = parseG2bHttpResponse(responses[taskIdx]);
+        const items = extractG2bItems(body);
+        if (items.length > 0) processItems(task, items);
+
+        let pageNo = 2;
+        while ((pageNo - 1) * 100 < Number(body.totalCount || 0)) {
+          const extraQs = [
+            `serviceKey=${g2bKey}`,
+            `pageNo=${pageNo}`,
+            `numOfRows=100`,
+            `type=json`,
+            `inqryDiv=1`,
+            `inqryBgnDt=${task.start}0000`,
+            `inqryEndDt=${task.end}2359`,
+            `bidNtceNm=${encodeURIComponent(task.keyword)}`
+          ].join("&");
+          const extraBody = fetchG2bJson(`${task.url}?${extraQs}`);
+          const extraItems = extractG2bItems(extraBody);
+          if (extraItems.length === 0) break;
+          processItems(task, extraItems);
+          pageNo++;
+          Utilities.sleep(80);
+        }
+      });
+
+      if (appendBuffer.length >= 200 || dirtyExistingKw) flushBuffer();
+      Utilities.sleep(CONFIG.STEP1_SLEEP_MS || 220);
+    } catch (e) {
+      flushBuffer();
+      props.setProperty(options.stateKey, String(i));
+      const msg = String(e.message || "");
+      Logger.log(`${options.errorPrefix}${msg}`);
+      if (!options.isAuto) {
+        if (options.clearOnError) clearTriggersByHandler(options.clearOnError);
+        safeAlert(options.errorMessage(msg));
+      }
+      return msg.includes("429") || msg.includes("LIMITED_NUMBER") ? "BLOCKED_429" : "ERROR";
+    }
+  }
+
+  flushBuffer();
+  props.setProperty(options.stateKey, String(taskQueue.length));
+  if (options.doneProperty) props.setProperty(options.doneProperty, "true");
+  Logger.log(options.completeLog(totalAdded));
+  if (!options.isAuto) safeAlert(options.completeMessage(totalAdded));
+  return "DONE";
+}
+
 /* ============================================================================
  * [키워드 추출·백필·집계 유틸리티 (기존 데이터 무손실 보존)]
  * ============================================================================ */
@@ -541,17 +751,12 @@ function testAllApis() {
 
 function step1_fetchOpeningResults(autoContext) {
   const isAuto = !!(autoContext && autoContext.isAuto);
-  const startTime = isAuto ? autoContext.startTime : Date.now();
-  const timeLimit = (autoContext && autoContext.timeLimitMs) || CONFIG.TIME_LIMIT_MS;
-  if (!isAuto) clearTriggersByHandler("step1_fetchOpeningResults");
-
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const rawSheet = ss.getSheetByName("1_개찰원본");
-  if (!rawSheet) {
-    if (!isAuto) safeAlert("먼저 [0. 시트 및 상태 전체 초기화]를 실행해주세요.");
+  if (!ss.getSheetByName("1_개찰원본") && !isAuto) {
+    safeAlert("먼저 [0. 시트 및 상태 전체 초기화]를 실행해주세요.");
     return "ERROR";
   }
-  ensureRawSheet(ss, false);
+  if (!isAuto) clearTriggersByHandler("step1_fetchOpeningResults");
 
   const props = PropertiesService.getScriptProperties();
   const currentHash = computeStep1ConfigHash();
@@ -566,204 +771,26 @@ function step1_fetchOpeningResults(autoContext) {
     props.setProperty("STEP1_CONFIG_HASH", currentHash);
   }
 
-  const existingRowMap = new Map();
-  const lastRow = rawSheet.getLastRow();
-  const existingGrid = [];
-
-  if (lastRow >= 2) {
-    const numCols = Math.max(rawSheet.getLastColumn(), 11);
-    const loaded = rawSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
-    for (let r = 0; r < loaded.length; r++) {
-      const normalized = [];
-      for (let c = 0; c < 11; c++) {
-        normalized.push(c < loaded[r].length ? loaded[r][c] : "");
-      }
-      existingGrid.push(normalized);
-
-      const k = makeNormBidKey(normalized[0], normalized[1]);
-      if (k && !existingRowMap.has(k)) {
-        existingRowMap.set(k, { gridIdx: r, kw: String(normalized[10] || "") });
-      }
-    }
-  }
-
-  const endpoints = [
-    { type: "공사", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoCnstwkPPSSrch" },
-    { type: "물품", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoThngPPSSrch" }
-  ];
-
-  const dateRanges = splitDateRangeByDays(CONFIG.START_DATE, CONFIG.END_DATE, CONFIG.MAX_DAYS_PER_CALL);
-  const taskQueue = [];
-  for (const ep of endpoints) {
-    for (const kw of CONFIG.KEYWORDS) {
-      for (const range of dateRanges) {
-        taskQueue.push({ type: ep.type, url: ep.url, keyword: kw, start: range.start, end: range.end });
-      }
-    }
-  }
-
-  const savedIdx = Number(props.getProperty("STEP1_CHECKPOINT") || "0");
-  if (savedIdx >= taskQueue.length) {
-    props.setProperty("STEP1_DONE", "true");
-    if (!isAuto) safeAlert("✅ 1단계 전체 기간 수집이 이미 완료되었습니다.");
-    return "DONE";
-  }
-
-  let appendBuffer = [];
-  let dirtyExistingKw = false;
-  let totalAdded = 0;
-
-  const flushBuffer = () => {
-    if (dirtyExistingKw && existingGrid.length > 0) {
-      const kwOnlyCol = existingGrid.map(r => [r[10]]);
-      rawSheet.getRange(2, 11, existingGrid.length, 1).setValues(kwOnlyCol);
-      dirtyExistingKw = false;
-    }
-
-    if (appendBuffer.length > 0) {
-      const startAppendRow = rawSheet.getLastRow() + 1;
-      rawSheet.getRange(startAppendRow, 1, appendBuffer.length, 11).setValues(appendBuffer);
-      for (let a = 0; a < appendBuffer.length; a++) {
-        const row = appendBuffer[a];
-        const k = makeNormBidKey(row[0], row[1]);
-        existingRowMap.set(k, { gridIdx: existingGrid.length, kw: String(row[10] || "") });
-        existingGrid.push(row);
-      }
-      totalAdded += appendBuffer.length;
-      appendBuffer = [];
-    }
-  };
-
-  const processItemsForTask = (task, items) => {
-    for (const item of items) {
-      const bidNo = String(item.bidNtceNo || "").trim();
-      const bidOrd = String(item.bidNtceOrd || "00").trim().padStart(2, "0");
-      if (!bidNo) continue;
-
-      const uniqueKey = makeNormBidKey(bidNo, bidOrd);
-      const title = String(item.bidNtceNm || "").trim();
-      if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) continue;
-
-      if (existingRowMap.has(uniqueKey)) {
-        const info = existingRowMap.get(uniqueKey);
-        const mergedKw = extractMatchedKeywords(title, task.keyword, info.kw);
-        if (mergedKw && mergedKw !== info.kw) {
-          info.kw = mergedKw;
-          if (info.gridIdx !== null && info.gridIdx !== undefined && existingGrid[info.gridIdx]) {
-            existingGrid[info.gridIdx][10] = mergedKw;
-            dirtyExistingKw = true;
-          }
-        }
-        continue;
-      }
-
-      let winner = "유찰/미확정";
-      let amount = 0;
-      if (item.opengCorpInfo) {
-        const parts = String(item.opengCorpInfo).split("^");
-        if (parts[0] && parts[0].trim()) winner = parts[0].trim();
-        if (parts[3] && !isNaN(Number(parts[3]))) amount = Number(parts[3]);
-      }
-
-      const matchedKw = extractMatchedKeywords(title, task.keyword, "");
-      existingRowMap.set(uniqueKey, { gridIdx: null, kw: matchedKw });
-      appendBuffer.push([
-        bidNo, bidOrd, task.type, title,
-        item.dminsttNm || item.ntceInsttNm || "",
-        amount, winner, item.opengDt || "", "대기", "N", matchedKw
-      ]);
-    }
-  };
-
-  const batchSize = CONFIG.STEP1_BATCH || 8;
-  const g2bKey = getFormattedG2bKey();
-
-  for (let i = savedIdx; i < taskQueue.length; i += batchSize) {
-    if (Date.now() - startTime > timeLimit) {
-      flushBuffer();
-      props.setProperty("STEP1_CHECKPOINT", String(i));
-      const pct = Math.round((i / taskQueue.length) * 100);
-      Logger.log(`[1단계 일시정지] 진행률 ${pct}% (${i}/${taskQueue.length}), 이번 회차 ${totalAdded}건 추가.`);
-      if (!isAuto) {
-        scheduleNextRun("step1_fetchOpeningResults", 1);
-        safeAlert(`⏳ 1단계 진행 중 (${pct}% 완료, 이번 회차 ${totalAdded}건 추가)\n1분 뒤 자동 재개됩니다.`);
-      }
-      return "TIMEOUT";
-    }
-
-    const chunkTasks = taskQueue.slice(i, i + batchSize);
-    const reqs = chunkTasks.map(task => {
-      const qs = [
-        `serviceKey=${g2bKey}`,
-        `pageNo=1`,
-        `numOfRows=100`,
-        `type=json`,
-        `inqryDiv=1`,
-        `inqryBgnDt=${task.start}0000`,
-        `inqryEndDt=${task.end}2359`,
-        `bidNtceNm=${encodeURIComponent(task.keyword)}`
-      ].join("&");
-      return { url: `${task.url}?${qs}`, muteHttpExceptions: true };
-    });
-
-    try {
-      const responses = UrlFetchApp.fetchAll(reqs);
-
-      for (let t = 0; t < chunkTasks.length; t++) {
-        const task = chunkTasks[t];
-        const body = parseG2bHttpResponse(responses[t]);
-        const items = extractG2bItems(body);
-        if (items.length === 0) continue;
-
-        processItemsForTask(task, items);
-
-        const totalCount = Number(body.totalCount || 0);
-        let pageNo = 2;
-        while ((pageNo - 1) * 100 < totalCount) {
-          const extraQs = [
-            `serviceKey=${g2bKey}`,
-            `pageNo=${pageNo}`,
-            `numOfRows=100`,
-            `type=json`,
-            `inqryDiv=1`,
-            `inqryBgnDt=${task.start}0000`,
-            `inqryEndDt=${task.end}2359`,
-            `bidNtceNm=${encodeURIComponent(task.keyword)}`
-          ].join("&");
-          const extraBody = fetchG2bJson(`${task.url}?${extraQs}`);
-          const extraItems = extractG2bItems(extraBody);
-          if (extraItems.length === 0) break;
-          processItemsForTask(task, extraItems);
-          pageNo++;
-          Utilities.sleep(80);
-        }
-      }
-
-      if (appendBuffer.length >= 200 || dirtyExistingKw) {
-        flushBuffer();
-      }
-      Utilities.sleep(CONFIG.STEP1_SLEEP_MS || 220);
-
-    } catch (e) {
-      flushBuffer();
-      props.setProperty("STEP1_CHECKPOINT", String(i));
-      const msg = String(e.message || "");
-      const is429 = msg.includes("429") || msg.includes("LIMITED_NUMBER");
-      Logger.log(`❌ 1단계 병렬 배치 중단 (index ${i}): ${msg}`);
-      if (!isAuto) {
-        clearTriggersByHandler("step1_fetchOpeningResults");
-        safeAlert(`❌ 1단계 API 오류로 중단됨:\n${msg}`);
-      }
-      return is429 ? "BLOCKED_429" : "ERROR";
-    }
-  }
-
-  flushBuffer();
-  props.setProperty("STEP1_CHECKPOINT", String(taskQueue.length));
-  props.setProperty("STEP1_DONE", "true");
-  Logger.log(`✅ 1단계 전체 완료 (이번 회차 ${totalAdded}건 추가)`);
-  if (!isAuto) safeAlert(`✅ 1단계 전체 완료 (이번 회차 ${totalAdded}건 추가)`);
-  return "DONE";
+  return collectOpeningResults({
+    isAuto,
+    startTime: isAuto ? autoContext.startTime : Date.now(),
+    timeLimit: (autoContext && autoContext.timeLimitMs) || CONFIG.TIME_LIMIT_MS,
+    startStr: CONFIG.START_DATE,
+    endStr: CONFIG.END_DATE,
+    stateKey: "STEP1_CHECKPOINT",
+    doneProperty: "STEP1_DONE",
+    timeoutHandler: "step1_fetchOpeningResults",
+    timeoutMessage: (index, total, added) => {
+      const pct = Math.round((index / total) * 100);
+      return `⏳ 1단계 진행 중 (${pct}% 완료, 이번 회차 ${added}건 추가)\n1분 뒤 자동 재개됩니다.`;
+    },
+    doneMessage: "✅ 1단계 전체 기간 수집이 이미 완료되었습니다.",
+    clearOnError: "step1_fetchOpeningResults",
+    errorPrefix: "❌ 1단계 병렬 배치 중단: ",
+    errorMessage: msg => `❌ 1단계 API 오류로 중단됨:\n${msg}`,
+    completeLog: added => `✅ 1단계 전체 완료 (이번 회차 ${added}건 추가)`,
+    completeMessage: added => `✅ 1단계 전체 완료 (이번 회차 ${added}건 추가)`
+  });
 }
 
 /* ============================================================================
@@ -1576,205 +1603,35 @@ function ops_getRollingDateRange(lookbackDays) {
 
 function ops_step1_fetchRecent(autoContext) {
   const isAuto = !!(autoContext && autoContext.isAuto);
-  const startTime = isAuto ? autoContext.startTime : Date.now();
-  const timeLimit = (autoContext && autoContext.timeLimitMs) || OPS_CONFIG.TIME_LIMIT_MS;
-
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const rawSheet = ensureRawSheet(ss, false);
+  ensureRawSheet(ss, false);
   const props = PropertiesService.getScriptProperties();
 
   const { startStr, endStr } = ops_getRollingDateRange(OPS_CONFIG.LOOKBACK_DAYS);
   const runTag = `${startStr}_${endStr}`;
   const stateKey = `OPS_STEP1_IDX_${runTag}`;
-
   const lastRunTag = props.getProperty("OPS_LAST_RUN_TAG");
   if (lastRunTag && lastRunTag !== runTag) {
     props.deleteProperty(`OPS_STEP1_IDX_${lastRunTag}`);
   }
   props.setProperty("OPS_LAST_RUN_TAG", runTag);
 
-  const existingRowMap = new Map();
-  const existingGrid = [];
-  const lastRow = rawSheet.getLastRow();
-
-  if (lastRow >= 2) {
-    const numCols = Math.max(rawSheet.getLastColumn(), 11);
-    const loaded = rawSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
-    for (let r = 0; r < loaded.length; r++) {
-      const normalized = [];
-      for (let c = 0; c < 11; c++) {
-        normalized.push(c < loaded[r].length ? loaded[r][c] : "");
-      }
-      existingGrid.push(normalized);
-      const k = makeNormBidKey(normalized[0], normalized[1]);
-      if (k && !existingRowMap.has(k)) {
-        existingRowMap.set(k, { gridIdx: r, kw: String(normalized[10] || "") });
-      }
-    }
-  }
-
-  const endpoints = [
-    { type: "공사", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoCnstwkPPSSrch" },
-    { type: "물품", url: "https://apis.data.go.kr/1230000/as/ScsbidInfoService/getOpengResultListInfoThngPPSSrch" }
-  ];
-
-  const dateRanges = splitDateRangeByDays(startStr, endStr, CONFIG.MAX_DAYS_PER_CALL || 7);
-  const taskQueue = [];
-  for (const ep of endpoints) {
-    for (const kw of CONFIG.KEYWORDS) {
-      for (const range of dateRanges) {
-        taskQueue.push({ type: ep.type, url: ep.url, keyword: kw, start: range.start, end: range.end });
-      }
-    }
-  }
-
-  const savedIdx = Number(props.getProperty(stateKey) || "0");
-  if (savedIdx >= taskQueue.length) {
-    if (!isAuto) safeAlert(`✅ 운영 1단계(${startStr}~${endStr}) 수집이 이미 완료되었습니다.`);
-    return "DONE";
-  }
-
-  let appendBuffer = [];
-  let dirtyExistingKw = false;
-  let totalAdded = 0;
-
-  const flushBuffer = () => {
-    if (dirtyExistingKw && existingGrid.length > 0) {
-      rawSheet.getRange(2, 11, existingGrid.length, 1).setValues(existingGrid.map(r => [r[10]]));
-      dirtyExistingKw = false;
-    }
-    if (appendBuffer.length > 0) {
-      const startAppendRow = rawSheet.getLastRow() + 1;
-      rawSheet.getRange(startAppendRow, 1, appendBuffer.length, 11).setValues(appendBuffer);
-      for (let a = 0; a < appendBuffer.length; a++) {
-        const row = appendBuffer[a];
-        const k = makeNormBidKey(row[0], row[1]);
-        existingRowMap.set(k, { gridIdx: existingGrid.length, kw: String(row[10] || "") });
-        existingGrid.push(row);
-      }
-      totalAdded += appendBuffer.length;
-      appendBuffer = [];
-    }
-  };
-
-  const processItems = (task, items) => {
-    for (const item of items) {
-      const bidNo = String(item.bidNtceNo || "").trim();
-      const bidOrd = String(item.bidNtceOrd || "00").trim().padStart(2, "0");
-      if (!bidNo) continue;
-
-      const uniqueKey = makeNormBidKey(bidNo, bidOrd);
-      const title = String(item.bidNtceNm || "").trim();
-      if (CONFIG.EXCLUDE_KEYWORDS.some(ex => title.includes(ex))) continue;
-
-      if (existingRowMap.has(uniqueKey)) {
-        const info = existingRowMap.get(uniqueKey);
-        const mergedKw = extractMatchedKeywords(title, task.keyword, info.kw);
-        if (mergedKw && mergedKw !== info.kw) {
-          info.kw = mergedKw;
-          if (info.gridIdx !== null && info.gridIdx !== undefined && existingGrid[info.gridIdx]) {
-            existingGrid[info.gridIdx][10] = mergedKw;
-            dirtyExistingKw = true;
-          }
-        }
-        continue;
-      }
-
-      let winner = "유찰/미확정";
-      let amount = 0;
-      if (item.opengCorpInfo) {
-        const parts = String(item.opengCorpInfo).split("^");
-        if (parts[0] && parts[0].trim()) winner = parts[0].trim();
-        if (parts[3] && !isNaN(Number(parts[3]))) amount = Number(parts[3]);
-      }
-
-      const matchedKw = extractMatchedKeywords(title, task.keyword, "");
-      existingRowMap.set(uniqueKey, { gridIdx: null, kw: matchedKw });
-      appendBuffer.push([
-        bidNo, bidOrd, task.type, title,
-        item.dminsttNm || item.ntceInsttNm || "",
-        amount, winner, item.opengDt || "", "대기", "N", matchedKw
-      ]);
-    }
-  };
-
-  const batchSize = CONFIG.STEP1_BATCH || 8;
-  const g2bKey = getFormattedG2bKey();
-
-  for (let i = savedIdx; i < taskQueue.length; i += batchSize) {
-    if (Date.now() - startTime > timeLimit) {
-      flushBuffer();
-      props.setProperty(stateKey, String(i));
-      if (!isAuto) {
-        scheduleNextRun("ops_runDailyPipeline", 1);
-        safeAlert(`⏳ 운영 1단계 진행 중 (${i}/${taskQueue.length} 구간, ${totalAdded}건 추가)\n1분 뒤 이어서 실행됩니다.`);
-      }
-      return "TIMEOUT";
-    }
-
-    const chunkTasks = taskQueue.slice(i, i + batchSize);
-    const reqs = chunkTasks.map(task => {
-      const qs = [
-        `serviceKey=${g2bKey}`,
-        `pageNo=1`,
-        `numOfRows=100`,
-        `type=json`,
-        `inqryDiv=1`,
-        `inqryBgnDt=${task.start}0000`,
-        `inqryEndDt=${task.end}2359`,
-        `bidNtceNm=${encodeURIComponent(task.keyword)}`
-      ].join("&");
-      return { url: `${task.url}?${qs}`, muteHttpExceptions: true };
-    });
-
-    try {
-      const responses = UrlFetchApp.fetchAll(reqs);
-      for (let t = 0; t < chunkTasks.length; t++) {
-        const task = chunkTasks[t];
-        const body = parseG2bHttpResponse(responses[t]);
-        const items = extractG2bItems(body);
-        if (items.length === 0) continue;
-        processItems(task, items);
-
-        const totalCount = Number(body.totalCount || 0);
-        let pageNo = 2;
-        while ((pageNo - 1) * 100 < totalCount) {
-          const extraQs = [
-            `serviceKey=${g2bKey}`,
-            `pageNo=${pageNo}`,
-            `numOfRows=100`,
-            `type=json`,
-            `inqryDiv=1`,
-            `inqryBgnDt=${task.start}0000`,
-            `inqryEndDt=${task.end}2359`,
-            `bidNtceNm=${encodeURIComponent(task.keyword)}`
-          ].join("&");
-          const extraBody = fetchG2bJson(`${task.url}?${extraQs}`);
-          const extraItems = extractG2bItems(extraBody);
-          if (extraItems.length === 0) break;
-          processItems(task, extraItems);
-          pageNo++;
-          Utilities.sleep(80);
-        }
-      }
-
-      if (appendBuffer.length >= 200 || dirtyExistingKw) flushBuffer();
-      Utilities.sleep(CONFIG.STEP1_SLEEP_MS || 220);
-    } catch (e) {
-      flushBuffer();
-      props.setProperty(stateKey, String(i));
-      const msg = String(e.message || "");
-      Logger.log(`❌ 운영 1단계 오류: ${msg}`);
-      if (!isAuto) safeAlert(`❌ 운영 1단계 오류:\n${msg}`);
-      return msg.includes("429") || msg.includes("LIMITED_NUMBER") ? "BLOCKED_429" : "ERROR";
-    }
-  }
-
-  flushBuffer();
-  props.setProperty(stateKey, String(taskQueue.length));
-  Logger.log(`✅ 운영 1단계(${startStr}~${endStr}) 완료: ${totalAdded}건 신규 추가`);
-  if (!isAuto) safeAlert(`✅ 운영 1단계(${startStr}~${endStr}) 완료: ${totalAdded}건 신규 추가`);
-  return "DONE";
+  return collectOpeningResults({
+    isAuto,
+    startTime: isAuto ? autoContext.startTime : Date.now(),
+    timeLimit: (autoContext && autoContext.timeLimitMs) || OPS_CONFIG.TIME_LIMIT_MS,
+    startStr,
+    endStr,
+    stateKey,
+    timeoutHandler: "ops_runDailyPipeline",
+    timeoutMessage: (index, total, added) =>
+      `⏳ 운영 1단계 진행 중 (${index}/${total} 구간, ${added}건 추가)\n1분 뒤 이어서 실행됩니다.`,
+    doneMessage: `✅ 운영 1단계(${startStr}~${endStr}) 수집이 이미 완료되었습니다.`,
+    errorPrefix: "❌ 운영 1단계 오류: ",
+    errorMessage: msg => `❌ 운영 1단계 오류:\n${msg}`,
+    completeLog: added => `✅ 운영 1단계(${startStr}~${endStr}) 완료: ${added}건 신규 추가`,
+    completeMessage: added => `✅ 운영 1단계(${startStr}~${endStr}) 완료: ${added}건 신규 추가`
+  });
 }
 
 function ops_runDailyPipeline() {
@@ -2918,215 +2775,3 @@ function calculateCorpPriorities(silent = false) {
     safeAlert(`✅ 우선순위 산출 완료 (가중치 미적용)\n집계 공고: ${seenBidKeys.size}건 / 반영 업체: ${bizCol.length}개사`);
   }
 }
-
-/*
-function runOnceRemoveDuplicates() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const logs = [];
-
-  // 1. 1_개찰원본 (키: A열 공고번호 + B열 숫자차수)
-  const s1 = ss.getSheetByName("1_개찰원본");
-  if (s1 && s1.getLastRow() >= 2) {
-    const lastRow = s1.getLastRow();
-    const lastCol = s1.getLastColumn();
-    const vals = s1.getRange(2, 1, lastRow - 1, lastCol).getValues();
-    const seen = new Set();
-    const out = [];
-    let removed = 0;
-
-    for (const r of vals) {
-      const no = String(r[0] || "").trim().replace(/\s+/g, "");
-      const ord = String(Number(String(r[1] || "0").trim() || 0));
-      if (!no) {
-        out.push(r);
-        continue;
-      }
-      const key = `${no}-${ord}`;
-      if (seen.has(key)) {
-        removed++;
-        continue;
-      }
-      seen.add(key);
-      out.push(r);
-    }
-
-    if (removed > 0) {
-      s1.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-      s1.getRange(2, 1, out.length, lastCol).setValues(out);
-    }
-    logs.push(`1_개찰원본: 중복 ${removed}건 제거 (남은 ${out.length}건)`);
-  }
-
-  // 2. 2_최종결과 (키: A열 입찰키 정규화)
-  const s2 = ss.getSheetByName("2_최종결과");
-  if (s2 && s2.getLastRow() >= 2) {
-    const lastRow = s2.getLastRow();
-    const lastCol = s2.getLastColumn();
-    const vals = s2.getRange(2, 1, lastRow - 1, lastCol).getValues();
-    const seen = new Set();
-    const out = [];
-    let removed = 0;
-
-    for (const r of vals) {
-      const raw = String(r[0] || "").trim();
-      if (!raw) {
-        out.push(r);
-        continue;
-      }
-      const p = raw.split("-");
-      const key = p.length >= 2 ? `${p[0].trim()}-${String(Number(p[1].trim() || 0))}` : raw;
-      if (seen.has(key)) {
-        removed++;
-        continue;
-      }
-      seen.add(key);
-      out.push(r);
-    }
-
-    if (removed > 0) {
-      s2.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-      s2.getRange(2, 1, out.length, lastCol).setValues(out);
-    }
-    logs.push(`2_최종결과: 중복 ${removed}건 제거 (남은 ${out.length}건)`);
-  }
-
-  // 3. 3_업체정보DB (키: A열 사업자번호 10자리 숫자, L열 등급 보존)
-  const s3 = ss.getSheetByName("3_업체정보DB");
-  if (s3 && s3.getLastRow() >= 2) {
-    const lastRow = s3.getLastRow();
-    const lastCol = s3.getLastColumn();
-    const vals = s3.getRange(2, 1, lastRow - 1, lastCol).getValues();
-    const idxMap = new Map();
-    const out = [];
-    let removed = 0;
-
-    for (const r of vals) {
-      const biz = String(r[0] || "").replace(/[^0-9]/g, "");
-      if (biz.length !== 10) {
-        out.push(r);
-        continue;
-      }
-      if (idxMap.has(biz)) {
-        const idx = idxMap.get(biz);
-        if (lastCol >= 12 && !String(out[idx][11] || "").trim() && String(r[11] || "").trim()) {
-          out[idx][11] = r[11];
-        }
-        removed++;
-        continue;
-      }
-      idxMap.set(biz, out.length);
-      out.push(r);
-    }
-
-    if (removed > 0) {
-      s3.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-      s3.getRange(2, 1, out.length, lastCol).setValues(out);
-    }
-    logs.push(`3_업체정보DB: 중복 ${removed}개사 제거 (남은 ${out.length}개사)`);
-  }
-
-  Logger.log(logs.join("\n"));
-  try {
-    SpreadsheetApp.getUi().alert("✅ 중복 제거 완료\n\n" + logs.join("\n"));
-  } catch (e) {}
-}
-*/
-
-/*
-function runOnceRecountCorpStatsFixed() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const s2 = ss.getSheetByName("2_최종결과");
-  const s3 = ss.getSheetByName("3_업체정보DB");
-  if (!s2 || !s3 || s2.getLastRow() < 2 || s3.getLastRow() < 2) {
-    safeAlert("2_최종결과 또는 3_업체정보DB 데이터가 없습니다.");
-    return;
-  }
-
-  // 3_업체정보DB 1행 헤더에서 대상 열 인덱스(0-based) 자동 찾기
-  const s3Headers = s3.getRange(1, 1, 1, s3.getLastColumn()).getValues()[0].map(h => String(h || "").trim());
-  const summaryColIdx = s3Headers.findIndex(h => h.includes("입찰참여요약") || h.includes("참여요약"));
-  const kwColIdx = s3Headers.findIndex(h => h.includes("주요참여키워드") || h.includes("참여키워드"));
-
-  if (summaryColIdx === -1 && kwColIdx === -1) {
-    safeAlert("3_업체정보DB 1행에서 '입찰참여요약' 또는 '주요참여키워드' 헤더를 찾지 못했습니다.\n헤더: " + s3Headers.join(" | "));
-    return;
-  }
-
-  const resRows = s2.getRange(2, 1, s2.getLastRow() - 1, Math.max(s2.getLastColumn(), 13)).getValues();
-  const seenBid = new Set();
-  const stats = new Map();
-
-  const ensure = (biz) => {
-    if (!stats.has(biz)) stats.set(biz, { win: 0, bid: 0, amt: 0, kwMap: new Map() });
-    return stats.get(biz);
-  };
-
-  for (const r of resRows) {
-    const rawKey = String(r[0] || "").trim();
-    if (!rawKey) continue;
-    const p = rawKey.split("-");
-    const normKey = p.length >= 2 ? `${p[0].trim()}-${String(Number(p[1].trim() || 0))}` : rawKey;
-    if (seenBid.has(normKey)) continue;
-    seenBid.add(normKey);
-
-    const amt = Number(String(r[5] || "0").replace(/[^0-9.-]/g, "")) || 0;
-    const winBiz = String(r[7] || "").replace(/[^0-9]/g, "");
-    const pBizs = String(r[9] || "")
-      .split(",")
-      .map(s => s.replace(/[^0-9]/g, ""))
-      .filter(b => b.length === 10);
-    const kws = (!r[12] || String(r[12]).trim() === "정보없음")
-      ? []
-      : String(r[12]).split(",").map(s => s.replace(/\(\d+\)$/, "").trim()).filter(Boolean);
-
-    const allBiz = new Set(pBizs);
-    if (winBiz.length === 10) allBiz.add(winBiz);
-
-    for (const biz of allBiz) {
-      const st = ensure(biz);
-      st.bid += 1;
-      if (biz === winBiz) {
-        st.win += 1;
-        st.amt += amt;
-      }
-      for (const kw of kws) {
-        st.kwMap.set(kw, (st.kwMap.get(kw) || 0) + 1);
-      }
-    }
-  }
-
-  const corpLastRow = s3.getLastRow();
-  const corpLastCol = s3.getLastColumn();
-  const corpRows = s3.getRange(2, 1, corpLastRow - 1, corpLastCol).getValues();
-  let matchedCount = 0;
-
-  for (let i = 0; i < corpRows.length; i++) {
-    const biz = String(corpRows[i][0] || "").replace(/[^0-9]/g, "");
-    const st = stats.get(biz);
-    if (!st) continue;
-    matchedCount++;
-
-    if (summaryColIdx !== -1) {
-      const eok = st.amt >= 100000000
-        ? `${(st.amt / 100000000).toFixed(1)}억`
-        : `${Math.round(st.amt / 10000)}만`;
-      corpRows[i][summaryColIdx] = `참여 ${st.bid}회 / 낙찰 ${st.win}회 (${eok})`;
-    }
-
-    if (kwColIdx !== -1 && st.kwMap.size > 0) {
-      corpRows[i][kwColIdx] = Array.from(st.kwMap.entries())
-        .sort((a, b) => b[1] - a[1])
-        .map(([k, cnt]) => `${k}(${cnt})`)
-        .join(", ");
-    }
-  }
-
-  s3.getRange(2, 1, corpLastRow - 1, corpLastCol).setValues(corpRows);
-  safeAlert(
-    `✅ 리카운트 완료\n` +
-    `- 유니크 공고 집계: ${seenBid.size}건\n` +
-    `- 매칭된 업체 수: ${matchedCount} / ${corpRows.length}개사\n` +
-    `- 반영 열: 요약=${summaryColIdx >= 0 ? (summaryColIdx + 1) + "열" : "미발견"}, 키워드=${kwColIdx >= 0 ? (kwColIdx + 1) + "열" : "미발견"}`
-  );
-}
-*/
