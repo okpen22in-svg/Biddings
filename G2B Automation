@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * [v5.8] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
+ * [v5.8.2] 나라장터 낙찰정보(PPSSrch + OpengCompt) + 사용자정보(UsrInfo02) + Gemini AI
  * - 초기 적재: 1(병렬수집 + K열 키워드) → 2(AI분류) → 3(병렬 Upsert A~M) → 4(병렬 Upsert A~N)
  * - 운영 전환: 매일 최근 N일 증분 수집 → AI분류 → Upsert → 키워드집계 → 공유시트 동적 미러링
  * - 기존 적재/정제 데이터 및 수기 CRM 리드등급(L열) 무손실 보존
@@ -81,7 +81,7 @@ const MIRROR_CONFIG = {
  */
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
-  ui.createMenu("❄️ 나라장터 수집기 v5.8")
+  ui.createMenu("❄️ 나라장터 수집기 v5.8.2")
     .addItem("0. 시트 및 상태 전체 초기화 (주의: 데이터 삭제)", "setupSheets")
     .addItem("0-1. API 연결 사전 진단 (필수)", "testAllApis")
     .addSeparator()
@@ -143,7 +143,7 @@ function setupSheets() {
     "CORP_REGION_BACKFILL_NEXT_ROW", "CORP_REGION_BACKFILL_UPDATED"
   ].forEach(k => props.deleteProperty(k));
 
-  safeAlert("✅ [v5.8] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
+  safeAlert("✅ [v5.8.2] 시트 3개 및 수집 상태 초기화가 완료되었습니다.\n먼저 [0-1. API 연결 사전 진단]을 실행해 정상 여부를 확인하세요.");
 }
 
 function ensureRawSheet(ss, clearExisting) {
@@ -745,7 +745,7 @@ function testAllApis() {
     results.push(`❌ 2단계 Gemini API 오류: ${e.message}`);
   }
 
-  safeAlert("[v5.8 API 사전 진단 결과]\n\n" + results.join("\n\n"));
+  safeAlert("[v5.8.2 API 사전 진단 결과]\n\n" + results.join("\n\n"));
 }
 
 /* ============================================================================
@@ -859,7 +859,7 @@ function step2_filterWithGemini(autoContext) {
 
 [대상(isTarget = true) 기준]
 - 냉동/냉장 설비, 저온저장고, 냉동기, 칠러, 유니트쿨러, 쇼케이스, 콜드체인, 공조냉동 공사 및 관련 기기·부품의 구매·설치·교체
-- 냉동·냉장용 기계/설비 신설 및 교체, 냉동·냉장 탑차 제작·구매
+- 냉동·냉장용 기계/설비 신설 및 교체
 - 병원·보건소·연구실용 초저온냉동고(Deep Freezer), 혈액냉장고, 백신·시약 냉장고 구매·설치
 
 [제외(isTarget = false) 기준]
@@ -868,7 +868,7 @@ function step2_filterWithGemini(autoContext) {
 - 식자재, 급식, 농수축산물, 냉동식품 납품
 - 단순 정비, 수리, 유지보수, 세척, 냉매 충전 및 단순 소모품 구매
 - 일반 건축, 토목, 전기, 소방 공사 중 냉동/냉장이 부수적으로 언급된 건
-- 가정용 일반 냉장고·김치냉장고 단순 구매
+- 가정용 일반 냉장고·김치냉장고 단순 구매, 냉동·냉장 탑차 제작·구매
 
 [판별 예시]
 - "농산물 저온저장고 냉동기 및 유니트쿨러 교체공사" (낙찰: OO냉동설비) -> isTarget: true
@@ -2011,7 +2011,7 @@ function sendCompletionEmailAlarm() {
     .join(", ");
   const sheetUrl = ss.getUrl();
 
-  const subject = `[나라장터 수집기 v5.8] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
+  const subject = `[나라장터 수집기 v5.8.2] 전체 데이터 수집 및 정리 완료 (최종 ${totalFinal}건 / 업체DB ${totalCorps}개사)`;
   const body = [
     "안녕하세요, 나라장터 냉동/냉장 입찰 데이터 무인 자동 수집이 모두 완료되었습니다.",
     "",
@@ -2340,8 +2340,8 @@ function filterItemsByGeminiForOps(rawCandidates, apiKey) {
     const prompt = `
 너는 공공입찰(나라장터) 데이터 분류 전문가다.
 아래 입찰/사전규격 목록의 공고명(title), 구분(type), 발주기관(instt), 금액(amount)을 종합해 판별하라.
-[대상(isTarget = true)] 냉동/냉장 설비, 저온저장고, 냉동기, 칠러, 유니트쿨러, 쇼케이스, 콜드체인, 공조냉동 공사 및 관련 기기·부품의 구매·설치·교체, 냉동·냉장 탑차, 병원·연구실 초저온냉동고·혈액/백신냉장고 구매·설치.
-[제외(isTarget = false)] 극저온(He/초전도/양자/반도체 공정), 흡수식 냉동기, 식자재·급식·농수축산물 납품, 단순 정비·수리·유지보수·세척·냉매충전·소모품, 일반 건축/토목/전기/소방 부수 언급, 가정용 일반냉장고 단순구매.
+[대상(isTarget = true)] 냉동/냉장 설비, 저온저장고, 냉동기, 칠러, 유니트쿨러, 쇼케이스, 콜드체인, 공조냉동 공사 및 관련 기기·부품의 구매·설치·교체, 병원·연구실 초저온냉동고·혈액/백신냉장고 구매·설치.
+[제외(isTarget = false)] 극저온(He/초전도/양자/반도체 공정), 흡수식 냉동기, 식자재·급식·농수축산물 납품, 단순 정비·수리·유지보수·세척·냉매충전·소모품, 일반 건축/토목/전기/소방 부수 언급, 가정용 일반냉장고 단순구매, 냉동·냉장 탑차.
 [입력 데이터]
 ${JSON.stringify(promptItems)}
 `;
@@ -2659,7 +2659,7 @@ function sendDailyNewUpcomingEmail(summary) {
 
   const bidCnt = summary.newBids.length;
   const specCnt = summary.newSpecs.length;
-  const subject = `[나라장터 수집기 v5.8] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
+  const subject = `[나라장터 수집기 v5.8.2] 신규 입찰공고 ${bidCnt}건 · 사전규격 ${specCnt}건 알림 (${summary.rangeStr})`;
 
   const lines = [
     `안녕하세요, 나라장터 일일 자동 수집 결과 새로운 대상 공고/사전규격이 등록되었습니다.`,
